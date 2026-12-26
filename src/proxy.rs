@@ -547,13 +547,14 @@ pub fn download(url: &str, out: &Path, duration: Duration) -> Result<u64> {
         }
     }
     let mut file = File::create(out)?;
-    let deadline = Instant::now() + duration;
+    // Elapsed time, not a deadline: a huge `duration` must not overflow.
+    let started = Instant::now();
     let mut total = 0u64;
     let mut chunk = [0u8; 64 * 1024];
     reader
         .get_ref()
         .set_read_timeout(Some(Duration::from_millis(200)))?;
-    while Instant::now() < deadline {
+    while started.elapsed() < duration {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {

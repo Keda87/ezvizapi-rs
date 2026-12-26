@@ -41,7 +41,13 @@ pub fn probe(url: &str, cfg: SessionConfig) -> Result<Probe> {
     let mut source = MediaSource::open(url, cfg, stop.clone())?;
     let mut prefix = Vec::new();
     let mut detector = Detector::default();
+    // `idle` restarts with every packet, so a camera that keeps sending data
+    // the detector cannot use needs its own bound.
+    let started = Instant::now();
     let format = loop {
+        if started.elapsed() >= cfg.first_media {
+            return Err(Error::Stream("could not detect the stream format in time"));
+        }
         let body = match source.next_media() {
             Ok(body) => body,
             // The camera ended while an RTP codec was still open: use what was seen.

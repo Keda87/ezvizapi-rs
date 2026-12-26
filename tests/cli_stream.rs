@@ -68,6 +68,16 @@ fn stream_commands_validate_their_arguments() {
             "--seconds",
             "-1",
         ],
+        &[
+            "stream",
+            "dump",
+            "--serial",
+            "S",
+            "--out",
+            "x",
+            "--seconds",
+            "0",
+        ],
     ] {
         let (ok, code, stderr) = run(args);
         assert!(!ok && code == 2, "{args:?}: {stderr}");

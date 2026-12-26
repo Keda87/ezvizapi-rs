@@ -84,7 +84,7 @@ enum StreamCommand {
         #[arg(long)]
         out: PathBuf,
         /// Stop after this many seconds (or when the camera ends the stream).
-        #[arg(long, default_value_t = 10)]
+        #[arg(long, default_value_t = 10, value_parser = clap::value_parser!(u64).range(1..))]
         seconds: u64,
         /// Record the camera's stream packets as received (8-byte ysproto
         /// header + body each), before depacketising or decryption.
@@ -245,9 +245,12 @@ fn stream(path: &Path, action: StreamCommand) -> CliResult {
         ..
     } = &action
     {
-        let total = with_client(path, |client| {
-            Ok(client.dump_raw_stream(serial, *channel, out, Duration::from_secs(*seconds))?)
-        })?;
+        // The token is saved before the capture, which Ctrl+C can cut short.
+        let capture = with_client(
+            path,
+            |client| Ok(client.prepare_raw_dump(serial, *channel)?),
+        )?;
+        let total = capture.record(out, Duration::from_secs(*seconds))?;
         println!("dump: {total} raw bytes -> {}", out.display());
         return Ok(());
     }

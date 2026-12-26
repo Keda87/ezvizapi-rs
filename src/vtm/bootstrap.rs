@@ -24,6 +24,47 @@ fn api_error(message: &'static str) -> Error {
     }
 }
 
+/// A raw capture ready to start. Holds the stream URL, which carries tokens.
+pub struct RawCapture {
+    url: String,
+}
+
+impl RawCapture {
+    /// Records the stream into `out` for `duration`; returns the bytes written.
+    pub fn record(self, out: &std::path::Path, duration: std::time::Duration) -> Result<u64> {
+        use std::io::Write;
+        use std::time::Duration;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // A stalled camera must not hold the capture past its duration.
+        let cfg = SessionConfig {
+            idle: duration.clamp(Duration::from_secs(1), Duration::from_secs(3600)),
+            ..SessionConfig::default()
+        };
+        let mut source = MediaSource::open(&self.url, cfg, stop)?;
+        let mut file = std::fs::File::create(out)?;
+        let started = std::time::Instant::now();
+        let mut total = 0u64;
+        while started.elapsed() < duration {
+            match source.next_raw() {
+                Ok(packet) => {
+                    let h = packet.header;
+                    let frame = encode_packet(&packet.body, h.channel, h.message_code, h.sequence)?;
+                    file.write_all(&frame)?;
+                    total += frame.len() as u64;
+                }
+                // The camera ending the stream is the end of the capture.
+                Err(_) if total > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        file.flush()?;
+        if total == 0 {
+            return Err(Error::Stream("the stream produced no data"));
+        }
+        Ok(total)
+    }
+}
+
 /// Options for [`EzvizClient::start_stream`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StreamOptions {
@@ -221,36 +262,17 @@ impl EzvizClient {
         out: &std::path::Path,
         duration: std::time::Duration,
     ) -> Result<u64> {
-        use std::io::Write;
-        let url = self.live_stream_url(serial, channel)?;
-        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        // A stalled camera must not hold the capture past its duration.
-        let cfg = SessionConfig {
-            idle: duration.max(std::time::Duration::from_secs(1)),
-            ..SessionConfig::default()
-        };
-        let mut source = MediaSource::open(&url, cfg, stop)?;
-        let mut file = std::fs::File::create(out)?;
-        let deadline = std::time::Instant::now() + duration;
-        let mut total = 0u64;
-        while std::time::Instant::now() < deadline {
-            match source.next_raw() {
-                Ok(packet) => {
-                    let h = packet.header;
-                    let frame = encode_packet(&packet.body, h.channel, h.message_code, h.sequence)?;
-                    file.write_all(&frame)?;
-                    total += frame.len() as u64;
-                }
-                // The camera ending the stream is the end of the capture.
-                Err(_) if total > 0 => break,
-                Err(err) => return Err(err),
-            }
-        }
-        file.flush()?;
-        if total == 0 {
-            return Err(Error::Stream("the stream produced no data"));
-        }
-        Ok(total)
+        self.prepare_raw_dump(serial, channel)?
+            .record(out, duration)
+    }
+
+    /// The cloud half of [`dump_raw_stream`](Self::dump_raw_stream). Persist the
+    /// token after this and before [`RawCapture::record`]: the session may have
+    /// been rotated, and a capture can be interrupted.
+    pub fn prepare_raw_dump(&mut self, serial: &str, channel: u8) -> Result<RawCapture> {
+        Ok(RawCapture {
+            url: self.live_stream_url(serial, channel)?,
+        })
     }
 
     fn start_stream_inner(

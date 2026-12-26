@@ -29,7 +29,7 @@ The MPEG-PS stream path has only been tested against fake servers.
 | M1        | Login, refresh, MFA, pagelist, PTZ, camera key  | Done (email MFA only) |
 | M2        | VTM/VTDU live stream, loopback HTTP server      | Done (real camera: RTP only) |
 | M3        | Video decryption                                | Done (real camera: HEVC only) |
-| M4        | Hardening                                       | Planned |
+| M4        | Hardening                                       | Partial |
 
 Details are in the [design spec](docs/superpowers/specs/2026-12-26-ezvizapi-rs-design.md).
 

@@ -1,6 +1,6 @@
 [package]
 name = "ezvizapi"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Unofficial EZVIZ cloud API client, live stream server and video decryption"
 license = "Apache-2.0"
@@ -22,7 +22,7 @@ path = "src/main.rs"
 aes = { version = "0.9.4", features = ["zeroize"] }
 base64 = "0.22"
 clap = { version = "4.5", features = ["derive"] }
-ctrlc = "3.5.4"
+ctrlc = { version = "3.5.4", features = ["termination"] }
 mac_address = "1"
 md-5 = "0.10"
 rand = "0.8"

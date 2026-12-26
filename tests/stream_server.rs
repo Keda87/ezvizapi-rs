@@ -593,4 +593,20 @@ mod rtp {
         });
         assert!(probe(&vtm.url("a=b"), fast()).is_err());
     }
+
+    #[test]
+    fn probe_gives_up_on_a_camera_that_only_sends_unusable_packets() {
+        let vtm = FakeVtm::start(|mut peer| {
+            handshake(&mut peer, "s");
+            // Looks like RTP (version 2) but is too short to parse; sent often
+            // enough that the idle timeout never fires.
+            let until = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < until && peer.send_media(&[0x80]) {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let started = Instant::now();
+        assert!(probe(&vtm.url("a=b"), fast()).is_err());
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
 }
