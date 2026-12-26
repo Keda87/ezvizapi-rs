@@ -2,8 +2,13 @@
 name = "ezvizapi"
 version = "0.1.0"
 edition = "2021"
-description = "Minimal EZVIZ cloud API client and stream proxy"
+description = "Unofficial EZVIZ cloud API client, live stream server and video decryption"
 license = "Apache-2.0"
+repository = "https://github.com/Keda87/ezvizapi-rs"
+readme = "README.md"
+keywords = ["ezviz", "camera", "cctv", "streaming", "ptz"]
+categories = ["api-bindings", "multimedia::video", "command-line-utilities"]
+include = ["src/**", "README.md", "LICENSE", "NOTICE"]
 
 [lib]
 name = "ezvizapi"
