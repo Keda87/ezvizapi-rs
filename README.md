@@ -4,6 +4,18 @@ A Rust implementation of the parts of [`pyezvizapi`](https://pypi.org/project/py
 needed by an EZVIZ live viewer. One crate provides both the `ezvizapi` library
 and the `ezvizapi` CLI.
 
+Unofficial project, not affiliated with or endorsed by EZVIZ.
+
+## Install
+
+```sh
+cargo add ezvizapi      # library
+cargo install ezvizapi  # CLI
+```
+
+The `cargo run --` commands below are for a source checkout; with the installed
+CLI, type `ezvizapi` instead.
+
 ## Status
 
 Early development. Password login with email MFA, session refresh, device
