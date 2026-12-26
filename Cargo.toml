@@ -1,0 +1,31 @@
+[package]
+name = "ezvizapi"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal EZVIZ cloud API client and stream proxy"
+license = "Apache-2.0"
+
+[lib]
+name = "ezvizapi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ezvizapi"
+path = "src/main.rs"
+
+[dependencies]
+aes = { version = "0.9.4", features = ["zeroize"] }
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = "3.5.4"
+mac_address = "1"
+md-5 = "0.10"
+rand = "0.8"
+rpassword = "7"
+rsa = "0.9"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tempfile = "3.15"
+thiserror = "2.0"
+ureq = "3"
+zeroize = "1.9.2"

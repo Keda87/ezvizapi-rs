@@ -1,0 +1,6 @@
+/target/
+.env
+*.log
+ezviz_token.json
+# Left behind if the process dies inside save_token; holds the token.
+.tmp*

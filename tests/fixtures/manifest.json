@@ -1,0 +1,30 @@
+{
+ "hevc": {
+  "detected": 2,
+  "size": 15057
+ },
+ "h264": {
+  "detected": 1,
+  "size": 12579
+ },
+ "hevc_no_audio": {
+  "detected": 2,
+  "size": 76590
+ },
+ "h264_encrypted_header": {
+  "detected": 0,
+  "size": 15688
+ },
+ "h264_encrypted_header_no_audio": {
+  "detected": 0,
+  "size": 76452
+ },
+ "hevc_capped_pes": {
+  "detected": 2,
+  "size": 11214
+ },
+ "hevc_zero_length_pes": {
+  "detected": 2,
+  "size": 11214
+ }
+}
