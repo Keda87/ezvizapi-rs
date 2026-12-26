@@ -31,6 +31,7 @@ fn cfg() -> SessionConfig {
         startup: Duration::from_secs(2),
         first_media: Duration::from_secs(2),
         idle: Duration::from_secs(5),
+        reconnect: Duration::from_secs(2),
         keepalive: Duration::from_millis(200),
     }
 }

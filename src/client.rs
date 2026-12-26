@@ -2,13 +2,17 @@
 
 use crate::error::{Error, Result};
 use crate::pagination::{collect_pagelist, recover_inventory};
+use crate::proxy::lock;
 use crate::token::Token;
 use crate::vtm::bootstrap::{derive_auth_addr, missing_auth_addr, session_sign};
+use crate::vtm::conn::STOPPED;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use md5::{Digest, Md5};
 use rsa::{pkcs8::DecodePublicKey, Pkcs1v15Encrypt, RsaPublicKey};
 use serde_json::{Map, Value};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const LOGIN: &str = "/v3/users/login/v6";
 const PUBLIC_KEY: &str = "/v3/users/publickey";
@@ -27,6 +31,9 @@ const VTDU_TOKEN: &str = "/vtdutoken2";
 const MAX_RETRIES: u32 = 3;
 const PAGE_LIMIT: u32 = 30;
 const VTM_PAGE_LIMIT: u32 = 50;
+/// Longest cloud lookup of a reconnecting stream; dropping the stream waits for
+/// the one in progress.
+const BACKGROUND_TIMEOUT: Duration = Duration::from_secs(5);
 /// `http` only when plain HTTP was allowed and `host` is this machine.
 fn is_loopback_host(authority: &str) -> bool {
     let authority = authority
@@ -66,12 +73,43 @@ pub enum LoginResult {
     },
 }
 
+/// Gets the new token after each refresh or login.
+type OnRotated = Box<dyn FnMut(&Token) + Send>;
+
+/// One cloud session, shared by a client and the handles of its streams.
+struct Session {
+    token: Mutex<Token>,
+    /// Held for a whole refresh or login: a refresh id works only once, so no
+    /// two handles may send the same one.
+    rotation: Mutex<Option<OnRotated>>,
+}
+
+/// When a stream's handle must stop sending requests.
+struct Limit {
+    stop: Arc<AtomicBool>,
+    deadline: Instant,
+}
+
+impl Limit {
+    fn check(&self) -> Result<()> {
+        if self.stop.load(Ordering::Relaxed) {
+            return Err(Error::Stream(STOPPED));
+        }
+        if Instant::now() >= self.deadline {
+            return Err(Error::Stream("the camera stream did not come back in time"));
+        }
+        Ok(())
+    }
+}
+
 pub struct EzvizClient {
     agent: ureq::Agent,
-    token: Token,
+    session: Arc<Session>,
     account: Option<String>,
     password_digest: Option<String>,
     allow_plain_http: bool,
+    /// Only for the handle of a reconnecting stream.
+    limit: Option<Limit>,
 }
 
 impl EzvizClient {
@@ -107,10 +145,14 @@ impl EzvizClient {
             .into();
         Ok(Self {
             agent,
-            token,
+            session: Arc::new(Session {
+                token: Mutex::new(token),
+                rotation: Mutex::new(None),
+            }),
             account: account.map(str::to_owned),
             password_digest: password.map(md5_hex),
             allow_plain_http: false,
+            limit: None,
         })
     }
 
@@ -124,28 +166,74 @@ impl EzvizClient {
         self.allow_plain_http = true;
     }
 
+    /// A second handle to this cloud session for a stream's own thread; a refresh
+    /// on either one counts for both. It has no password, because logging in
+    /// again could send a verification code nobody asked for.
+    pub(crate) fn reconnect_handle(&self) -> Self {
+        Self {
+            agent: self.agent.clone(),
+            session: Arc::clone(&self.session),
+            account: None,
+            password_digest: None,
+            allow_plain_http: self.allow_plain_http,
+            limit: None,
+        }
+    }
+
+    /// Sends no further request once `stop` is set or `deadline` has passed.
+    pub(crate) fn limit_requests(&mut self, stop: &Arc<AtomicBool>, deadline: Instant) {
+        self.limit = Some(Limit {
+            stop: Arc::clone(stop),
+            deadline,
+        });
+    }
+
     pub fn export_token(&self) -> Token {
-        self.token.clone()
+        self.lock_token().clone()
+    }
+
+    /// Calls `callback` with the new token after every refresh or login, also
+    /// when a stream refreshes the session in the background. Save the token
+    /// there: the previous one no longer works.
+    ///
+    /// It runs on the thread that refreshed, while other refreshes wait for it,
+    /// so it must not use the client or drop a stream.
+    pub fn on_token_rotated(&mut self, callback: impl FnMut(&Token) + Send + 'static) {
+        *lock(&self.session.rotation) = Some(Box::new(callback));
     }
 
     /// Refreshes an existing session, falling back to a password login when the
     /// session has expired. Persist the returned token: refreshing rotates it.
     pub fn login(&mut self, sms_code: Option<&str>) -> Result<LoginResult> {
-        if self.token.has_session() {
-            match self.refresh_token() {
+        self.login_locked(sms_code, &mut lock(&self.session.rotation))
+    }
+
+    fn login_locked(
+        &self,
+        sms_code: Option<&str>,
+        rotation: &mut Option<OnRotated>,
+    ) -> Result<LoginResult> {
+        let has_session = self.lock_token().has_session();
+        if has_session {
+            match self.refresh_locked(rotation) {
                 Ok(()) => return Ok(LoginResult::LoggedIn(self.export_token())),
                 Err(Error::SessionExpired) if self.password_digest.is_some() => {
-                    self.token.session_id = None;
-                    self.token.rf_session_id = None;
+                    let mut token = self.lock_token();
+                    token.session_id = None;
+                    token.rf_session_id = None;
                 }
                 Err(err) => return Err(err),
             }
         }
-        self.password_login(sms_code)
+        self.password_login(sms_code, rotation)
     }
 
     pub fn refresh_token(&mut self) -> Result<()> {
-        let Some(refresh_id) = self.token.rf_session_id.clone() else {
+        self.refresh_locked(&mut lock(&self.session.rotation))
+    }
+
+    fn refresh_locked(&self, rotation: &mut Option<OnRotated>) -> Result<()> {
+        let Some(refresh_id) = self.lock_token().rf_session_id.clone() else {
             return Err(Error::CredentialsRequired);
         };
         let feature_code = self.feature_code();
@@ -167,8 +255,12 @@ impl EzvizClient {
         }
         let session_id = field(&response, "sessionInfo", "sessionId")?;
         let refresh_id = field(&response, "sessionInfo", "refreshSessionId")?;
-        self.token.session_id = Some(session_id);
-        self.token.rf_session_id = Some(refresh_id);
+        {
+            let mut token = self.lock_token();
+            token.session_id = Some(session_id);
+            token.rf_session_id = Some(refresh_id);
+        }
+        self.report_rotation(rotation);
         Ok(())
     }
 
@@ -178,13 +270,14 @@ impl EzvizClient {
     pub fn discover_services(&mut self) -> Result<()> {
         let mut attempt = 0;
         let mut response = loop {
+            let used = self.session_id();
             let response = self.authed(|client| client.get(SERVER_INFO))?;
             // An expired session can also arrive as HTTP 200, `meta.code` 401.
             if meta_code(&response) != Some(401) || attempt == MAX_RETRIES {
                 break response;
             }
             attempt += 1;
-            self.relogin()?;
+            self.relogin(&used)?;
         };
         if meta_code(&response) != Some(200) {
             return Err(api_error(meta_code(&response), "service discovery failed"));
@@ -198,7 +291,7 @@ impl EzvizClient {
             let parts = joined.split('|').map(Value::from).collect();
             urls.insert("sysConf".into(), Value::Array(parts));
         }
-        self.token.service_urls = Some(urls);
+        self.lock_token().service_urls = Some(urls);
         Ok(())
     }
 
@@ -255,7 +348,7 @@ impl EzvizClient {
         loop {
             let response = self.authed(|client| {
                 let feature_code = client.feature_code();
-                let session_id = client.token.session_id.clone().unwrap_or_default();
+                let session_id = client.session_id();
                 let mut form = vec![
                     ("serial", serial),
                     ("clientNo", "web_site"),
@@ -321,7 +414,7 @@ impl EzvizClient {
         let mut attempt = 0;
         let response = loop {
             let url = format!("{}{VTDU_TOKEN}", self.auth_base_url()?);
-            let session_id = self.token.session_id.clone().unwrap_or_default();
+            let session_id = self.session_id();
             let sign = session_sign(&session_id)?;
             let result = self.request_url(
                 "GET",
@@ -334,7 +427,7 @@ impl EzvizClient {
                     code: Some(401), ..
                 }) if attempt < MAX_RETRIES => {
                     attempt += 1;
-                    self.relogin()?;
+                    self.relogin(&session_id)?;
                 }
                 other => break other?,
             }
@@ -368,12 +461,13 @@ impl EzvizClient {
                 })
                 .filter(|addr| !missing_auth_addr(addr))
         };
-        if known(&self.token).is_none() {
+        if known(&self.lock_token()).is_none() {
             self.discover_services()?;
         }
-        let addr = match known(&self.token) {
+        let cached = known(&self.lock_token());
+        let addr = match cached {
             Some(addr) => addr.trim().to_owned(),
-            None => derive_auth_addr(&self.token.api_url)?,
+            None => derive_auth_addr(&self.lock_token().api_url)?,
         };
         // Even a stored `http://` authAddr goes through the loopback rule.
         let addr = if let Some(rest) = addr.strip_prefix("http://") {
@@ -396,11 +490,12 @@ impl EzvizClient {
             ("filter", filter),
         ];
         for _ in 0..=MAX_RETRIES {
+            let used = self.session_id();
             let page = self.authed(|client| client.request("GET", PAGELIST, &query, None))?;
             if meta_code(&page) == Some(200) {
                 return Ok(page);
             }
-            self.relogin()?;
+            self.relogin(&used)?;
         }
         Err(api_error(None, "pagelist retries exceeded"))
     }
@@ -408,24 +503,35 @@ impl EzvizClient {
     /// Runs `call`, re-authenticating and retrying when the cloud answers 401.
     fn authed(&mut self, call: impl Fn(&Self) -> Result<Value>) -> Result<Value> {
         for _ in 0..MAX_RETRIES {
+            let used = self.session_id();
             match call(self) {
                 Err(Error::Api {
                     code: Some(401), ..
-                }) => self.relogin()?,
+                }) => self.relogin(&used)?,
                 other => return other,
             }
         }
         call(self)
     }
 
-    fn relogin(&mut self) -> Result<()> {
-        match self.login(None)? {
+    /// Renews the session after the cloud rejected `used`, unless another handle
+    /// has replaced it since.
+    fn relogin(&self, used: &str) -> Result<()> {
+        let mut rotation = lock(&self.session.rotation);
+        if self.session_id() != used {
+            return Ok(());
+        }
+        match self.login_locked(None, &mut rotation)? {
             LoginResult::LoggedIn(_) => Ok(()),
             LoginResult::MfaRequired { .. } => Err(Error::MfaRequired),
         }
     }
 
-    fn password_login(&mut self, sms_code: Option<&str>) -> Result<LoginResult> {
+    fn password_login(
+        &self,
+        sms_code: Option<&str>,
+        rotation: &mut Option<OnRotated>,
+    ) -> Result<LoginResult> {
         let (Some(account), Some(digest)) = (self.account.clone(), self.password_digest.clone())
         else {
             return Err(Error::CredentialsRequired);
@@ -451,10 +557,12 @@ impl EzvizClient {
             let response = self.send_form("POST", LOGIN, &form)?;
             match meta_code(&response) {
                 Some(200) => {
-                    self.install_session(&response)?;
+                    self.install_session(&response, rotation)?;
                     return Ok(LoginResult::LoggedIn(self.export_token()));
                 }
-                Some(1100) => self.token.api_url = field(&response, "loginArea", "apiDomain")?,
+                Some(1100) => {
+                    self.lock_token().api_url = field(&response, "loginArea", "apiDomain")?
+                }
                 Some(6002) if sms_code.is_none() => {
                     self.send_mfa_code(&account, &response)?;
                     return Ok(LoginResult::MfaRequired {
@@ -467,18 +575,22 @@ impl EzvizClient {
         Err(api_error(Some(1100), "too many region redirects"))
     }
 
-    fn install_session(&mut self, response: &Value) -> Result<()> {
+    fn install_session(&self, response: &Value, rotation: &mut Option<OnRotated>) -> Result<()> {
         // Read every field before changing the token.
         let session_id = field(response, "loginSession", "sessionId")?;
         let refresh_id = field(response, "loginSession", "rfSessionId")?;
         let username = field(response, "loginUser", "username")?;
         let api_url = field(response, "loginArea", "apiDomain")?;
-        self.token.session_id = Some(session_id);
-        self.token.rf_session_id = Some(refresh_id);
-        self.token.username = Some(username);
-        self.token.api_url = api_url;
-        // Cached endpoints may belong to another account or region.
-        self.token.service_urls = None;
+        {
+            let mut token = self.lock_token();
+            token.session_id = Some(session_id);
+            token.rf_session_id = Some(refresh_id);
+            token.username = Some(username);
+            token.api_url = api_url;
+            // Cached endpoints may belong to another account or region.
+            token.service_urls = None;
+        }
+        self.report_rotation(rotation);
         Ok(())
     }
 
@@ -540,8 +652,24 @@ impl EzvizClient {
         Ok(STANDARD.encode(cipher))
     }
 
+    fn lock_token(&self) -> MutexGuard<'_, Token> {
+        lock(&self.session.token)
+    }
+
+    /// Hands the new token to the callback, still under the rotation lock so that
+    /// a later token cannot overtake it.
+    fn report_rotation(&self, rotation: &mut Option<OnRotated>) {
+        if let Some(callback) = rotation {
+            callback(&self.export_token());
+        }
+    }
+
+    fn session_id(&self) -> String {
+        self.lock_token().session_id.clone().unwrap_or_default()
+    }
+
     fn feature_code(&self) -> String {
-        self.token.feature_code.clone().unwrap_or_default()
+        self.lock_token().feature_code.clone().unwrap_or_default()
     }
 
     /// `http` only when plain HTTP was allowed and `host` is this machine.
@@ -554,17 +682,15 @@ impl EzvizClient {
     }
 
     fn url(&self, path: &str) -> String {
-        format!(
-            "{}://{}{path}",
-            self.scheme_for(&self.token.api_url),
-            self.token.api_url
-        )
+        let api_url = self.lock_token().api_url.clone();
+        format!("{}://{}{path}", self.scheme_for(&api_url), api_url)
     }
 
     fn headers<B>(&self, mut request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        let token = self.lock_token();
         for (name, value) in [
-            ("featureCode", self.token.feature_code.as_deref()),
-            ("sessionId", self.token.session_id.as_deref()),
+            ("featureCode", token.feature_code.as_deref()),
+            ("sessionId", token.session_id.as_deref()),
             ("clientType", Some("3")),
             ("netType", Some("WIFI")),
             ("customno", Some("1000001")),
@@ -599,9 +725,20 @@ impl EzvizClient {
         query: &[(&str, &str)],
         form: Option<&[(&str, &str)]>,
     ) -> Result<Value> {
+        if let Some(limit) = &self.limit {
+            limit.check()?;
+        }
         let response = match form {
             None => {
                 let mut request = self.agent.get(url);
+                // Forms keep the full time: cutting a session refresh short would
+                // lose the new token.
+                if self.limit.is_some() {
+                    request = request
+                        .config()
+                        .timeout_global(Some(BACKGROUND_TIMEOUT))
+                        .build();
+                }
                 for (key, value) in query {
                     request = request.query(key, value);
                 }
@@ -775,7 +912,7 @@ mod tests {
 
     fn client(host: &str, password: Option<&str>, token: Token) -> EzvizClient {
         let mut client = EzvizClient::new(Some("user@example.com"), password, Some(token)).unwrap();
-        client.token.api_url = host.to_owned();
+        client.lock_token().api_url = host.to_owned();
         client.use_plain_http();
         client
     }
@@ -837,7 +974,7 @@ mod tests {
             "loginArea": {"apiDomain": "region.example.invalid"},
         });
         let (host, server) = serve(vec![key, logged_in]);
-        client.token.api_url = host;
+        client.lock_token().api_url = host;
         let LoginResult::LoggedIn(token) = client.login(Some("012345")).unwrap() else {
             panic!("expected a session");
         };
@@ -1010,6 +1147,28 @@ mod tests {
     }
 
     #[test]
+    fn a_session_that_was_already_replaced_is_not_refreshed_again() {
+        // Nothing listens there, so sending a refresh fails.
+        let client = client("127.0.0.1:1", None, session_token());
+        client.relogin("an older session").unwrap();
+        assert!(client.relogin("old-session").is_err());
+    }
+
+    #[test]
+    fn a_stream_never_logs_in_with_the_password() {
+        // The page request, then the refresh; a login would be a third request.
+        let (host, server) = serve(vec![json!({"__status": 401}), json!({"__status": 401})]);
+        let client = client(&host, Some("secret"), session_token());
+        let mut stream = client.reconnect_handle();
+        assert!(matches!(
+            stream.get_vtm_page_list(),
+            Err(Error::SessionExpired)
+        ));
+        let requests = server.join().unwrap();
+        assert!(requests[1].line.starts_with("PUT /v3/apigateway/login "));
+    }
+
+    #[test]
     fn pagelist_gives_up_after_bounded_retries() {
         // 4 rejected pages, each followed by a successful refresh.
         let mut responses = Vec::new();
@@ -1131,7 +1290,7 @@ mod tests {
         client.use_plain_http();
         assert_eq!(client.url("/x"), "https://example.com/x");
         for host in ["127.0.0.1:8080", "localhost:9", "[::1]:443"] {
-            client.token.api_url = host.to_owned();
+            client.lock_token().api_url = host.to_owned();
             assert_eq!(client.url("/x"), format!("http://{host}/x"));
         }
         // A stored authAddr with an explicit scheme obeys the same rule.
@@ -1140,7 +1299,7 @@ mod tests {
             ("http://127.0.0.1:9", "http://127.0.0.1:9"),
             ("https://remote.example", "https://remote.example"),
         ] {
-            client.token.service_urls = Some(
+            client.lock_token().service_urls = Some(
                 serde_json::json!({"authAddr": auth_addr})
                     .as_object()
                     .unwrap()

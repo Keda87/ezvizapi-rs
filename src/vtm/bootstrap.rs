@@ -226,6 +226,11 @@ impl EzvizClient {
     /// `GET /<random token>.ps`; see [`StreamServer`]. Dropping it stops the
     /// camera session and joins every thread. With `opts.decrypt` the camera
     /// key is fetched first and the video is served decrypted.
+    ///
+    /// When the camera drops mid-stream the server reconnects on its own
+    /// ([`StreamServer::reconnect_with`]). That can refresh the cloud session long
+    /// after this call; [`on_token_rotated`](Self::on_token_rotated) reports the
+    /// token to save.
     pub fn start_stream(
         &mut self,
         serial: &str,
@@ -286,7 +291,13 @@ impl EzvizClient {
         // Learn what the camera sends (PS, TS or RTP video) now: the format
         // decides the URL's extension.
         let probe = probe(&url, cfg)?;
-        StreamServer::bind_probed(url, cfg, key, probe)
+        let mut client = self.reconnect_handle();
+        let serial = serial.to_owned();
+        let server = StreamServer::bind_probed(url, cfg, key, probe)?;
+        Ok(server.reconnect_with(move |stop, deadline| {
+            client.limit_requests(stop, deadline);
+            client.live_stream_url(&serial, channel)
+        }))
     }
 }
 

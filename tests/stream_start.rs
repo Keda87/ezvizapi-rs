@@ -3,13 +3,27 @@
 mod common;
 
 use common::*;
-use ezvizapi::vtm::protocol::build_stream_info_request;
+use ezvizapi::vtm::protocol::{self, build_stream_info_request};
 use ezvizapi::{Error, StreamOptions, StreamStatus};
 use serde_json::{json, Value};
+use std::io::Read;
+use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const WAIT: Duration = Duration::from_secs(5);
+
+/// Whether the camera already had its one session. A later one gets an answer
+/// that no reconnect can fix, so the response is exactly the first session.
+fn had_its_session(peer: &mut VtmPeer) -> bool {
+    if peer.index == 0 {
+        return false;
+    }
+    handshake(peer, "ssn");
+    peer.send(protocol::CHANNEL_ENCRYPTED_STREAM, 0, &[0]);
+    true
+}
 
 /// Routes the bootstrap requests; `vtm_port` is where the camera fake listens.
 fn cloud(vtm_port: u16, token_reply: Value) -> FakeCloud {
@@ -61,6 +75,9 @@ fn bootstrap_builds_the_stream_url_and_serves_the_camera() {
     let request = Arc::new(Mutex::new(None));
     let request2 = request.clone();
     let vtm = FakeVtm::start(move |mut peer| {
+        if had_its_session(&mut peer) {
+            return;
+        }
         *request2.lock().unwrap() = handshake(&mut peer, "ssn");
         peer.send_media(&ps_packet(5, 300));
     });
@@ -120,6 +137,9 @@ const PLAIN: &[u8] = include_bytes!("fixtures/hevc.plain.ps");
 /// Camera that sends the encrypted fixture in 1000-byte VTM packets.
 fn encrypted_camera() -> FakeVtm {
     FakeVtm::start(|mut peer| {
+        if had_its_session(&mut peer) {
+            return;
+        }
         handshake(&mut peer, "ssn");
         for piece in ENCRYPTED.chunks(1000) {
             peer.send_media(piece);
@@ -322,6 +342,9 @@ fn an_rtp_camera_gets_an_h264_url() {
     const RTP: &[u8] = include_bytes!("fixtures/rtp_h264_enc.rtp");
     const ES: &[u8] = include_bytes!("fixtures/rtp_h264_enc.es.dec");
     let vtm = FakeVtm::start(|mut peer| {
+        if had_its_session(&mut peer) {
+            return;
+        }
         handshake(&mut peer, "s");
         let mut rest = RTP;
         while !rest.is_empty() {
@@ -338,6 +361,141 @@ fn an_rtp_camera_gets_an_h264_url() {
     assert_eq!(server.format(), ezvizapi::StreamFormat::H264);
     assert!(server.url().ends_with(".h264"));
     assert!(http_get(server.url(), &[], None).body == ES);
+}
+
+/// Cloud whose first session can expire. As on the real one, a refresh id works
+/// only once.
+fn expiring_cloud(vtm_port: u16, expired: Arc<AtomicBool>) -> FakeCloud {
+    let refreshed = AtomicBool::new(false);
+    FakeCloud::start_with(move |request| {
+        let line = &request.line;
+        if line.starts_with("PUT /v3/apigateway/login") {
+            let known_id = request.body.contains("refreshSessionId=refresh&");
+            if !known_id || refreshed.swap(true, Ordering::Relaxed) {
+                return (403, json!({}));
+            }
+            (
+                200,
+                json!({"meta": {"code": 200},
+                       "sessionInfo": {"sessionId": session_jwt("new-sign"),
+                                       "refreshSessionId": "r2"}}),
+            )
+        } else if line.contains("/vtdutoken2") {
+            let token = if line.contains("sign=new-sign") {
+                "new-token"
+            } else {
+                "old-token"
+            };
+            (200, json!({"retcode": 0, "tokens": [token]}))
+        } else if expired.load(Ordering::Relaxed) && request.session != session_jwt("new-sign") {
+            // Slow, so that something else can happen before the answer.
+            std::thread::sleep(Duration::from_millis(300));
+            (401, json!({}))
+        } else if line.contains("/v3/userdevices/v1/resources/pagelist") {
+            (
+                200,
+                json!({"meta": {"code": 200}, "page": {"hasNext": false},
+                       "resourceInfos": [{"deviceSerial": "SER1", "localIndex": "1",
+                                          "resourceId": "r"}],
+                       "VTM": {"r": {"externalIp": "127.0.0.1", "port": vtm_port}}}),
+            )
+        } else {
+            (
+                200,
+                json!({"meta": {"code": 200}, "streamServerConfig": {}}),
+            )
+        }
+    })
+}
+
+/// Camera behind `expiring_cloud`. It sends packets tagged 1 until the session
+/// expires, then takes only a URL from the new session and tags its packets 2.
+fn expiring_camera(expired: Arc<AtomicBool>) -> FakeVtm {
+    FakeVtm::start(move |mut peer| {
+        let Some(request) = peer.read(WAIT) else {
+            return;
+        };
+        let fresh = String::from_utf8_lossy(&request.body).contains("ssn=new-token");
+        if expired.load(Ordering::Relaxed) && !fresh {
+            return;
+        }
+        peer.send(
+            protocol::CHANNEL_MESSAGE,
+            protocol::STREAMINFO_RSP,
+            &stream_info_rsp(0, Some("s"), None),
+        );
+        let packet = ps_packet(if fresh { 2 } else { 1 }, 100);
+        while peer.send_media(&packet) && (fresh || !expired.load(Ordering::Relaxed)) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    })
+}
+
+/// Whether `wanted` arrives before the response ends.
+fn receives(viewer: &mut TcpStream, wanted: &[u8]) -> bool {
+    let mut seen = Vec::new();
+    let mut chunk = [0u8; 8192];
+    while !seen.windows(wanted.len()).any(|w| w == wanted) {
+        match viewer.read(&mut chunk) {
+            Ok(0) | Err(_) => return false,
+            Ok(n) => seen.extend_from_slice(&chunk[..n]),
+        }
+    }
+    true
+}
+
+#[test]
+fn streams_that_drop_together_refresh_the_session_once_and_report_it() {
+    let expired = Arc::new(AtomicBool::new(false));
+    let vtm = expiring_camera(expired.clone());
+    let cloud = expiring_cloud(vtm.port, expired.clone());
+    let mut client = client_for(&cloud.host, "old-sign");
+    let reported = Arc::new(Mutex::new(Vec::new()));
+    let tokens = reported.clone();
+    client.on_token_rotated(move |token| tokens.lock().unwrap().push(token.clone()));
+    let servers = [(); 2].map(|()| {
+        client
+            .start_stream("SER1", 1, StreamOptions::default())
+            .unwrap()
+    });
+    let mut viewers = servers.each_ref().map(|server| open_get(server.url(), &[]));
+    expired.store(true, Ordering::Relaxed);
+    for viewer in &mut viewers {
+        assert!(receives(viewer, &ps_packet(2, 100)), "{servers:?}");
+    }
+    let refreshes = cloud
+        .requests()
+        .iter()
+        .filter(|r| r.starts_with("PUT /v3/apigateway/login"))
+        .count();
+    assert_eq!(refreshes, 1);
+    let token = client.export_token();
+    assert_eq!(token.rf_session_id.as_deref(), Some("r2"));
+    assert_eq!(*reported.lock().unwrap(), [token]);
+}
+
+#[test]
+fn dropping_the_server_ends_a_reconnect_between_cloud_requests() {
+    let expired = Arc::new(AtomicBool::new(false));
+    let vtm = expiring_camera(expired.clone());
+    let cloud = expiring_cloud(vtm.port, expired.clone());
+    let mut client = client_for(&cloud.host, "old-sign");
+    let server = client
+        .start_stream("SER1", 1, StreamOptions::default())
+        .unwrap();
+    let bootstrap = cloud.requests().len();
+    let _viewer = open_get(server.url(), &[]);
+    expired.store(true, Ordering::Relaxed);
+    let deadline = Instant::now() + WAIT;
+    while cloud.requests().len() == bootstrap {
+        assert!(Instant::now() < deadline, "the stream did not reconnect");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // The cloud is about to reject the session; nobody needs a new one any more.
+    let started = Instant::now();
+    drop(server);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(cloud.requests().len(), bootstrap + 1);
 }
 
 #[test]

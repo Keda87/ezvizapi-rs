@@ -17,6 +17,7 @@ fn fast() -> SessionConfig {
         startup: Duration::from_millis(800),
         first_media: Duration::from_millis(800),
         idle: Duration::from_secs(5),
+        reconnect: Duration::from_secs(2),
         keepalive: Duration::from_millis(200),
     }
 }
@@ -608,5 +609,254 @@ mod rtp {
         let started = Instant::now();
         assert!(probe(&vtm.url("a=b"), fast()).is_err());
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+}
+
+mod reconnect {
+    use super::*;
+    use ezvizapi::vtm::probe::probe;
+
+    /// Serves `vtm` and reconnects to it, on the same URL every time.
+    fn reconnecting(vtm: &FakeVtm, cfg: SessionConfig) -> StreamServer {
+        let url = vtm.url("a=b");
+        StreamServer::bind(url.clone(), cfg, None)
+            .unwrap()
+            .reconnect_with(move |_, _| Ok(url.clone()))
+    }
+
+    fn giving_up_after(reconnect: Duration) -> SessionConfig {
+        SessionConfig {
+            reconnect,
+            ..fast()
+        }
+    }
+
+    /// Sends one packet, then drops. Later connections get no answer at all, so
+    /// that a reconnect attempt hangs. Returns once the first attempt does.
+    fn hanging_reconnect() -> (FakeVtm, StreamServer, std::net::TcpStream) {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let vtm = FakeVtm::start(move |mut peer| {
+            count.fetch_add(1, Ordering::Relaxed);
+            if peer.index == 0 {
+                handshake(&mut peer, "s");
+                peer.send_media(&ps_packet(1, 100));
+            } else {
+                peer.closed_within(2 * WAIT);
+            }
+        });
+        let cfg = SessionConfig {
+            startup: 2 * WAIT,
+            ..giving_up_after(2 * WAIT)
+        };
+        let server = reconnecting(&vtm, cfg);
+        let client = open_get(server.url(), &[]);
+        let deadline = Instant::now() + WAIT;
+        while connections.load(Ordering::Relaxed) < 2 {
+            assert!(Instant::now() < deadline, "no reconnect attempt");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (vtm, server, client)
+    }
+
+    #[test]
+    fn a_dropped_camera_reconnects_into_the_same_response() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let vtm = FakeVtm::start(move |mut peer| {
+            count.fetch_add(1, Ordering::Relaxed);
+            handshake(&mut peer, "s");
+            if peer.index == 0 {
+                peer.send_media(&ps_packet(1, 100));
+            } else {
+                let packet = ps_packet(2, 100);
+                while peer.send_media(&packet) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        });
+        let url = vtm.url("a=b");
+        let refreshes = Arc::new(AtomicUsize::new(0));
+        let calls = refreshes.clone();
+        let server = StreamServer::bind(url.clone(), fast(), None)
+            .unwrap()
+            .reconnect_with(move |_, _| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Ok(url.clone())
+            });
+        let response = http_get(server.url(), &[], Some(200));
+        assert_eq!(response.status, 200);
+        let expected = [ps_packet(1, 100), ps_packet(2, 100)].concat();
+        assert_eq!(&response.body[..200], &expected[..]);
+        // The retry on the same URL worked; no cloud refresh was needed.
+        assert_eq!(refreshes.load(Ordering::Relaxed), 0);
+        assert_eq!(connections.load(Ordering::Relaxed), 2);
+        wait_for(&server, ended("client disconnected"));
+    }
+
+    #[test]
+    fn a_url_that_stopped_working_is_replaced_for_later_clients_too() {
+        let stale = FakeVtm::start(|mut peer| {
+            // Later connections close at once.
+            if peer.index == 0 {
+                handshake(&mut peer, "s");
+                peer.send_media(&ps_packet(1, 100));
+            }
+        });
+        let fresh_camera = FakeVtm::start(|mut peer| {
+            handshake(&mut peer, "s");
+            let packet = ps_packet(2, 100);
+            while peer.send_media(&packet) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let fresh = fresh_camera.url("a=b");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let server = StreamServer::bind(stale.url("a=b"), fast(), None)
+            .unwrap()
+            .reconnect_with(move |_, _| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Ok(fresh.clone())
+            });
+        let response = http_get(server.url(), &[], Some(200));
+        assert_eq!(response.status, 200);
+        let expected = [ps_packet(1, 100), ps_packet(2, 100)].concat();
+        assert_eq!(&response.body[..200], &expected[..]);
+        wait_for(&server, ended("client disconnected"));
+
+        let response = http_get(server.url(), &[], Some(100));
+        assert_eq!(response.status, 200);
+        assert_eq!(&response.body[..100], &ps_packet(2, 100)[..]);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_camera_that_does_not_come_back_ends_the_stream() {
+        let vtm = FakeVtm::start(|mut peer| {
+            if peer.index == 0 {
+                handshake(&mut peer, "s");
+                peer.send_media(&ps_packet(1, 100));
+            }
+        });
+        let server = reconnecting(&vtm, giving_up_after(Duration::from_secs(1)));
+        let started = Instant::now();
+        let response = http_get(server.url(), &[], None);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, ps_packet(1, 100));
+        wait_for(&server, |s| matches!(s, StreamStatus::Ended(_)));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_camera_that_keeps_dropping_is_neither_hammered_nor_retried_forever() {
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let vtm = FakeVtm::start(move |mut peer| {
+            count.fetch_add(1, Ordering::Relaxed);
+            handshake(&mut peer, "s");
+            peer.send_media(&ps_packet(1, 100));
+        });
+        let server = reconnecting(&vtm, giving_up_after(Duration::from_secs(1)));
+        // The limit is there so that endless reconnects fail instead of hanging.
+        http_get(server.url(), &[], Some(100 * 100));
+        wait_for(&server, ended("camera closed the stream"));
+        // The first session, then attempts at once, after 200 and after 400 ms;
+        // the next pause no longer fits into the second.
+        let connections = connections.load(Ordering::Relaxed);
+        assert!((2..=4).contains(&connections), "{connections}");
+    }
+
+    #[test]
+    fn a_camera_that_recovers_between_drops_is_reconnected_every_time() {
+        // Every session outlasts the reconnect time before it drops.
+        let connections = Arc::new(AtomicUsize::new(0));
+        let count = connections.clone();
+        let vtm = FakeVtm::start(move |mut peer| {
+            count.fetch_add(1, Ordering::Relaxed);
+            handshake(&mut peer, "s");
+            let until = Instant::now() + Duration::from_millis(900);
+            while Instant::now() < until && peer.send_media(&ps_packet(1, 100)) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+        let server = reconnecting(&vtm, giving_up_after(Duration::from_millis(500)));
+        let mut client = open_get(server.url(), &[]);
+        let mut sink = [0u8; 8192];
+        while connections.load(Ordering::Relaxed) < 3 {
+            assert!(client.read(&mut sink).unwrap() > 0, "the stream ended");
+        }
+    }
+
+    #[test]
+    fn a_late_reconnect_keeps_the_full_idle_timeout() {
+        // The camera is back after 500 ms of the 2 s, then stays silent for longer
+        // than the rest of them but far less than `idle` (5 s).
+        let started = Instant::now();
+        let vtm = FakeVtm::start(move |mut peer| {
+            if peer.index > 0 && started.elapsed() < Duration::from_millis(500) {
+                return;
+            }
+            handshake(&mut peer, "s");
+            peer.send_media(&ps_packet(1, 100));
+            if peer.index > 0 {
+                std::thread::sleep(Duration::from_millis(1800));
+                peer.send_media(&ps_packet(9, 100));
+                peer.closed_within(WAIT);
+            }
+        });
+        let server = reconnecting(&vtm, fast());
+        let response = http_get(server.url(), &[], Some(300));
+        let expected = [ps_packet(1, 100), ps_packet(1, 100), ps_packet(9, 100)].concat();
+        assert!(response.body == expected, "the pause ended the session");
+    }
+
+    #[test]
+    fn a_client_that_leaves_during_a_reconnect_frees_the_stream() {
+        let (_vtm, server, client) = hanging_reconnect();
+        let left = Instant::now();
+        drop(client);
+        wait_for(&server, ended("client disconnected"));
+        assert!(left.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn dropping_the_server_interrupts_a_reconnect_promptly() {
+        let (_vtm, server, _client) = hanging_reconnect();
+        let started = Instant::now();
+        drop(server);
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn an_rtp_camera_reconnects_after_a_session_too_short_to_detect_its_codec() {
+        const RTP: &[u8] = include_bytes!("fixtures/rtp_h264_clear.rtp");
+        const ES: &[u8] = include_bytes!("fixtures/rtp_h264_clear.es");
+        let vtm = FakeVtm::start(|mut peer| {
+            if peer.index > 2 {
+                return;
+            }
+            handshake(&mut peer, "s");
+            if peer.index == 1 {
+                // One audio packet (payload type 104), then the camera is gone.
+                peer.send_media(&[0x80, 104, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3]);
+                return;
+            }
+            let mut rest = RTP;
+            while !rest.is_empty() {
+                let len = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+                peer.send_media(&rest[4..4 + len]);
+                rest = &rest[4 + len..];
+            }
+        });
+        let cfg = giving_up_after(Duration::from_secs(1));
+        let url = vtm.url("a=b");
+        let probed = probe(&url, cfg).unwrap();
+        let server = StreamServer::bind_probed(url.clone(), cfg, None, probed)
+            .unwrap()
+            .reconnect_with(move |_, _| Ok(url.clone()));
+        let response = http_get(server.url(), &[], None);
+        assert_eq!(response.status, 200);
+        assert!(response.body == [ES, ES].concat());
     }
 }

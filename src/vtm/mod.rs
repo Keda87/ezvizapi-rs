@@ -12,7 +12,9 @@ use std::time::Duration;
 /// Timeouts for one camera session. Every wait is also cut short by the
 /// session's stop flag, so `Drop` never waits for these. A TCP connect cannot
 /// be interrupted: all addresses together are bounded by `connect` (and the
-/// startup budget); only name resolution has no bound.
+/// startup budget); only name resolution has no bound. Nor can the cloud request
+/// of a reconnect: `Drop` waits for the one in progress, up to 5 seconds, or 30
+/// when it refreshes the session.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionConfig {
     /// TCP connect, per address.
@@ -23,6 +25,11 @@ pub struct SessionConfig {
     pub first_media: Duration,
     /// Longest gap between media packets before the stream is declared dead.
     pub idle: Duration,
+    /// How long a stream server tries to reopen a dropped camera session before
+    /// it ends the stream; zero turns that off. No attempt starts later, but the
+    /// last one may still finish. A camera that drops again right after a
+    /// reconnect gets no extra time.
+    pub reconnect: Duration,
     pub keepalive: Duration,
 }
 
@@ -33,6 +40,7 @@ impl Default for SessionConfig {
             startup: Duration::from_secs(10),
             first_media: Duration::from_secs(10),
             idle: Duration::from_secs(20),
+            reconnect: Duration::from_secs(30),
             keepalive: Duration::from_secs(5),
         }
     }

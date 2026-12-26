@@ -1,10 +1,11 @@
 //! Loopback HTTP server that relays one camera session's MPEG bytes unchanged.
 //!
 //! Threads: one accept thread, plus at most one consumer thread (the active
-//! camera session). Both poll a shared stop flag every few milliseconds and
-//! [`StreamServer`]'s `Drop` joins them; nothing is detached. Buffers are
-//! bounded: a camera packet is at most 64 KiB and goes straight from the VTM
-//! socket to the client socket.
+//! camera session). Both poll a stop flag every few milliseconds and
+//! [`StreamServer`]'s `Drop` joins them; nothing is detached. While the consumer
+//! waits for the camera to come back, the accept thread checks that the client
+//! is still there. Buffers are bounded: a camera packet is at most 64 KiB and
+//! goes straight from the VTM socket to the client socket.
 
 use crate::error::{Error, Result};
 use crate::media::{MediaKey, StreamDecryptor};
@@ -23,6 +24,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+/// Supplies a fresh VTM URL; see [`StreamServer::reconnect_with`].
+type RefreshUrl = Box<dyn FnMut(&Arc<AtomicBool>, Instant) -> Result<String> + Send>;
+
 /// Accept-loop poll interval; bounds how late `Drop` is noticed.
 const POLL: Duration = Duration::from_millis(10);
 /// Time a client gets to send its request head.
@@ -33,11 +37,19 @@ const MAX_REQUEST_HEAD: usize = 8 * 1024;
 const HANDOFF_WINDOW: Duration = Duration::from_secs(5);
 /// A client that stops reading is dropped after this long.
 const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause before the second attempt to reopen a dropped camera session; the first
+/// is immediate. The pause then doubles up to `MAX_PAUSE`.
+const FIRST_PAUSE: Duration = Duration::from_millis(200);
+const MAX_PAUSE: Duration = Duration::from_secs(2);
+/// A camera that drops sooner than this after a reconnect has not recovered: the
+/// outage goes on.
+const RECOVERED_AFTER: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamStatus {
     /// No media has reached a client yet.
     Connecting,
+    /// Also while a dropped camera session is being reopened.
     Streaming,
     /// The last session ended; the reason is fixed text without secrets. A new
     /// `GET` starts a fresh session and moves the status back to `Connecting`.
@@ -46,14 +58,21 @@ pub enum StreamStatus {
 
 struct Shared {
     stop: Arc<AtomicBool>,
+    /// The camera's address; a reconnect may replace it.
+    vtm_url: Mutex<String>,
     /// A session opened at start-up to learn the format, for the first client.
     probe: Mutex<Option<Probe>>,
     status: Mutex<StreamStatus>,
     /// The active consumer's socket, so `Drop` can unblock a stalled write.
     client: Mutex<Option<TcpStream>>,
+    /// Re-bootstraps the VTM URL when the camera session drops mid-stream.
+    refresh_url: Mutex<Option<RefreshUrl>>,
+    /// The session waits for the camera to come back. It writes nothing to the
+    /// client meanwhile, so it cannot notice the client leaving.
+    reconnecting: AtomicBool,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -71,10 +90,11 @@ impl Shared {
 /// MPEG-TS cameras are served under the same URL with a `video/mp2t` type).
 /// One consumer at a time: while a session is active another `GET` gets
 /// `409 Conflict`. A `GET` starts the camera session; the session ends when the
-/// client disconnects, the camera stops, or the server is dropped. Any other
-/// path is `404`, other methods `405`; a `Range` header is ignored (always a
-/// full `200`); every response has `Connection: close`. If the camera session
-/// fails before media arrives the answer is `502`.
+/// client disconnects, the server is dropped, or the camera stops and does not
+/// come back (see [`reconnect_with`](Self::reconnect_with)). Any other path is
+/// `404`, other methods `405`; a `Range` header is ignored (always a full
+/// `200`); every response has `Connection: close`. If the camera session fails
+/// before media arrives the answer is `502`.
 ///
 /// With a [`MediaKey`] the camera's encrypted video NALs are decrypted on the
 /// way (MPEG-PS only); the output is still a plain MPEG-PS byte stream.
@@ -122,16 +142,19 @@ impl StreamServer {
             stop: probe
                 .as_ref()
                 .map_or_else(|| Arc::new(AtomicBool::new(false)), |p| p.stop.clone()),
+            vtm_url: Mutex::new(vtm_url),
             probe: Mutex::new(probe),
             status: Mutex::new(StreamStatus::Connecting),
             client: Mutex::new(None),
+            refresh_url: Mutex::new(None),
+            reconnecting: AtomicBool::new(false),
         });
         let accept = {
             let shared = Arc::clone(&shared);
             thread::Builder::new()
                 .name("ezviz-stream-accept".into())
                 .spawn(move || {
-                    accept_loop(listener, &path, &vtm_url, cfg, key, format, &shared);
+                    accept_loop(listener, &path, cfg, key, format, &shared);
                 })?
         };
         Ok(Self {
@@ -149,6 +172,22 @@ impl StreamServer {
 
     pub fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Reopens the camera session when it drops after media started flowing, so
+    /// that the same HTTP response goes on. Gives up after
+    /// [`SessionConfig::reconnect`]. Without this the response ends when the
+    /// camera session does.
+    ///
+    /// The current URL gets the first attempt; before each later one `refresh` is
+    /// asked for a new URL. It gets the session's stop flag and the time to give
+    /// up. Dropping the server waits for it, so it should heed both.
+    pub fn reconnect_with<F>(self, refresh: F) -> Self
+    where
+        F: FnMut(&Arc<AtomicBool>, Instant) -> Result<String> + Send + 'static,
+    {
+        *lock(&self.shared.refresh_url) = Some(Box::new(refresh));
+        self
     }
 
     pub fn status(&self) -> StreamStatus {
@@ -171,18 +210,22 @@ impl Drop for StreamServer {
 fn accept_loop(
     listener: TcpListener,
     path: &str,
-    vtm_url: &str,
     cfg: SessionConfig,
     key: Option<MediaKey>,
     format: StreamFormat,
     shared: &Arc<Shared>,
 ) {
     let mut consumer: Option<JoinHandle<()>> = None;
+    // Stops the active session; `shared.stop` stops the whole server.
+    let mut session_stop = Arc::new(AtomicBool::new(false));
     while !shared.stop.load(Ordering::Relaxed) {
         if consumer.as_ref().is_some_and(JoinHandle::is_finished) {
             if let Some(done) = consumer.take() {
                 let _ = done.join();
             }
+        }
+        if shared.reconnecting.load(Ordering::Relaxed) && client_left(shared) {
+            session_stop.store(true, Ordering::Relaxed);
         }
         match listener.accept() {
             Ok((mut sock, _)) => {
@@ -205,14 +248,15 @@ fn accept_loop(
                         };
                         *lock(&shared.client) = Some(registered);
                         shared.set_status(StreamStatus::Connecting);
+                        session_stop = Arc::new(AtomicBool::new(false));
                         let shared = Arc::clone(shared);
-                        let vtm_url = vtm_url.to_owned();
                         let key = key.clone();
                         let spawned = thread::Builder::new()
                             .name("ezviz-stream-session".into())
                             .spawn({
                                 let shared = Arc::clone(&shared);
-                                move || run_session(sock, &vtm_url, cfg, key, format, &shared)
+                                let stop = Arc::clone(&session_stop);
+                                move || run_session(sock, cfg, key, format, &stop, &shared)
                             });
                         match spawned {
                             Ok(handle) => consumer = Some(handle),
@@ -249,8 +293,26 @@ fn accept_loop(
             Err(_) => thread::sleep(POLL),
         }
     }
+    session_stop.store(true, Ordering::Relaxed);
     if let Some(consumer) = consumer {
         let _ = consumer.join();
+    }
+}
+
+/// Whether the active client has closed its connection. Its request was all it
+/// had to say, so anything it still sends is dropped.
+fn client_left(shared: &Shared) -> bool {
+    let client = lock(&shared.client);
+    let Some(mut client) = client.as_ref() else {
+        return false;
+    };
+    let _ = client.set_read_timeout(Some(Duration::from_millis(1)));
+    match client.read(&mut [0u8; 256]) {
+        Ok(n) => n == 0,
+        Err(e) => !matches!(
+            e.kind(),
+            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+        ),
     }
 }
 
@@ -325,13 +387,13 @@ fn reason_text(err: &Error) -> String {
 
 fn run_session(
     mut client: TcpStream,
-    vtm_url: &str,
     cfg: SessionConfig,
     key: Option<MediaKey>,
     format: StreamFormat,
+    stop: &Arc<AtomicBool>,
     shared: &Shared,
 ) {
-    let reason = relay(&mut client, vtm_url, cfg, key, format, shared);
+    let reason = relay(&mut client, cfg, key, format, stop, shared);
     let _ = client.shutdown(Shutdown::Both);
     *lock(&shared.client) = None;
     shared.set_status(StreamStatus::Ended(reason));
@@ -448,21 +510,24 @@ impl Output {
 /// Relays media until something ends it and returns why.
 fn relay(
     client: &mut TcpStream,
-    vtm_url: &str,
     cfg: SessionConfig,
     key: Option<MediaKey>,
     announced: StreamFormat,
+    stop: &Arc<AtomicBool>,
     shared: &Shared,
 ) -> String {
     let probe = lock(&shared.probe)
         .take()
         .filter(|p| p.created.elapsed() <= HANDOFF_WINDOW);
     let mut output = match probe {
-        Some(probe) => Output::new(probe.source, probe.prefix, key),
-        None => match MediaSource::open(vtm_url, cfg, shared.stop.clone()) {
-            Ok(source) => Output::new(source, Vec::new(), key),
-            Err(err) => return fail_before_media(client, &err),
-        },
+        Some(probe) => Output::new(probe.source, probe.prefix, key.clone()),
+        None => {
+            let url = lock(&shared.vtm_url).clone();
+            match MediaSource::open(&url, cfg, Arc::clone(stop)) {
+                Ok(source) => Output::new(source, Vec::new(), key.clone()),
+                Err(err) => return fail_before_media(client, &err),
+            }
+        }
     };
     let first = match output.next() {
         Ok(first) => first,
@@ -484,20 +549,181 @@ fn relay(
         return "client disconnected".to_owned();
     }
     shared.set_status(StreamStatus::Streaming);
+    let mut outage: Option<Outage> = None;
     loop {
-        match output.next() {
-            Ok(media) => {
-                if client.write_all(&media).is_err() {
-                    return if shared.stop.load(Ordering::Relaxed) {
-                        STOPPED.to_owned()
-                    } else {
-                        "client disconnected".to_owned()
-                    };
+        let media = match output.next() {
+            Ok(media) => media,
+            Err(err) if is_final(&err) || lock(&shared.refresh_url).is_none() => {
+                return end_reason(&err, shared);
+            }
+            Err(err) => {
+                if outage.as_ref().is_some_and(|o| o.is_over(cfg.reconnect)) {
+                    outage = None;
+                }
+                let outage = outage.get_or_insert_with(|| Outage::begin(cfg.reconnect));
+                shared.reconnecting.store(true, Ordering::Relaxed);
+                let reopened = reopen(outage, err, cfg, key.as_ref(), announced, stop, shared);
+                shared.reconnecting.store(false, Ordering::Relaxed);
+                match reopened {
+                    Ok((reopened, first)) => {
+                        output = reopened;
+                        first
+                    }
+                    Err(err) => return end_reason(&err, shared),
                 }
             }
-            Err(err) => return reason_text(&err),
+        };
+        if client.write_all(&media).is_err() {
+            return end_reason(&Error::Stream(STOPPED), shared);
         }
     }
+}
+
+/// Why a session ended. When it was cut off although the server goes on, the
+/// client left.
+fn end_reason(err: &Error, shared: &Shared) -> String {
+    if matches!(err, Error::Stream(STOPPED)) && !shared.stop.load(Ordering::Relaxed) {
+        return "client disconnected".to_owned();
+    }
+    reason_text(err)
+}
+
+/// Errors that another attempt cannot fix. Failing to detect a codec or the
+/// encryption is not one of them: that session may just have ended too early.
+fn is_final(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::SessionExpired
+            | Error::CredentialsRequired
+            | Error::MfaRequired
+            | Error::Unsupported(_)
+            | Error::Api {
+                code: Some(401 | 403),
+                ..
+            }
+            | Error::Stream(
+                STOPPED
+                    | "encrypted VTM stream is not supported"
+                    | "unsupported RTP video codec"
+                    | "conflicting RTP video codecs advertised"
+                    | "decrypting MPEG-TS is not supported"
+                    | "the camera sends a different format than announced"
+            )
+    )
+}
+
+/// A time in which the camera keeps dropping. When a reopened session drops again
+/// right away, the pauses and the time limit carry on, so that such a camera is
+/// neither hammered nor retried forever.
+struct Outage {
+    deadline: Instant,
+    /// Before the next attempt.
+    pause: Duration,
+    /// When the camera last came back.
+    reopened: Instant,
+}
+
+impl Outage {
+    fn begin(limit: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            deadline: now + limit,
+            pause: Duration::ZERO,
+            reopened: now,
+        }
+    }
+
+    /// Whether the camera has stayed up long enough to count as recovered.
+    fn is_over(&self, limit: Duration) -> bool {
+        self.reopened.elapsed() >= RECOVERED_AFTER.min(limit)
+    }
+}
+
+/// Connects afresh and waits for the first media of the reconnected session.
+fn open_output(
+    url: &str,
+    cfg: SessionConfig,
+    key: Option<MediaKey>,
+    announced: StreamFormat,
+    stop: Arc<AtomicBool>,
+) -> Result<(Output, Vec<u8>)> {
+    let mut output = Output::new(MediaSource::open(url, cfg, stop)?, Vec::new(), key);
+    let first = output.next()?;
+    let format = output.format().unwrap_or(announced);
+    if !announced.accepts(format) {
+        return Err(Error::Stream(
+            "the camera sends a different format than announced",
+        ));
+    }
+    Ok((output, first))
+}
+
+/// Reopens the camera session for a stream already in progress. The current URL
+/// gets the first attempt of an outage, each later one asks for a fresh URL.
+/// `last` is why the session dropped: the reason to give if no attempt fails.
+fn reopen(
+    outage: &mut Outage,
+    mut last: Error,
+    cfg: SessionConfig,
+    key: Option<&MediaKey>,
+    announced: StreamFormat,
+    stop: &Arc<AtomicBool>,
+    shared: &Shared,
+) -> Result<(Output, Vec<u8>)> {
+    loop {
+        let pause = outage.pause;
+        if Instant::now() + pause >= outage.deadline {
+            return Err(last);
+        }
+        if !sleep_unless_stopped(pause, stop) {
+            return Err(Error::Stream(STOPPED));
+        }
+        outage.pause = (pause * 2).clamp(FIRST_PAUSE, MAX_PAUSE);
+        if !pause.is_zero() {
+            let fresh = lock(&shared.refresh_url)
+                .as_mut()
+                .map(|refresh| refresh(stop, outage.deadline));
+            match fresh {
+                Some(Ok(url)) => *lock(&shared.vtm_url) = url,
+                Some(Err(err)) if is_final(&err) => return Err(err),
+                Some(Err(err)) => last = err,
+                None => {}
+            }
+        }
+        let left = outage.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(last);
+        }
+        // `idle` stays as it is: it applies long after this attempt.
+        let attempt = SessionConfig {
+            connect: cfg.connect.min(left),
+            startup: cfg.startup.min(left),
+            first_media: cfg.first_media.min(left),
+            ..cfg
+        };
+        let url = lock(&shared.vtm_url).clone();
+        match open_output(&url, attempt, key.cloned(), announced, Arc::clone(stop)) {
+            Ok(reopened) => {
+                outage.reopened = Instant::now();
+                return Ok(reopened);
+            }
+            Err(err) if is_final(&err) => return Err(err),
+            Err(err) => last = err,
+        }
+    }
+}
+
+/// Sleeps for `duration`, returning false early when `stop` is set.
+fn sleep_unless_stopped(duration: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    while !stop.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return true;
+        }
+        thread::sleep(POLL.min(remaining));
+    }
+    false
 }
 
 fn fail_before_media(client: &mut TcpStream, err: &Error) -> String {

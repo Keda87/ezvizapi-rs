@@ -142,14 +142,21 @@ fn main() -> ExitCode {
 
 type CliResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-/// Runs `action` with a client built from the saved token, then saves the token
-/// if the action rotated it (a session refresh invalidates the old one).
+/// Runs `action` with a client built from the saved token and saves every new
+/// token at once: a session refresh invalidates the old one, and a stream may
+/// refresh long after `action` returned.
 fn with_client<T>(
     path: &Path,
     action: impl FnOnce(&mut EzvizClient) -> CliResult<T>,
 ) -> CliResult<T> {
     let token = load_token(path)?;
     let mut client = EzvizClient::from_token(token.clone())?;
+    let file = path.to_owned();
+    client.on_token_rotated(move |token| {
+        if let Err(err) = save_token(&file, token) {
+            eprintln!("ezvizapi: warning: could not save the refreshed session: {err}");
+        }
+    });
     let result = action(&mut client);
     let current = client.export_token();
     if current != token {

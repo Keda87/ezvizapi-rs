@@ -18,6 +18,7 @@ fn fast() -> SessionConfig {
         startup: Duration::from_millis(600),
         first_media: Duration::from_millis(600),
         idle: Duration::from_millis(600),
+        reconnect: Duration::from_secs(2),
         keepalive: Duration::from_millis(100),
     }
 }

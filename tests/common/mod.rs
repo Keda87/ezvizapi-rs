@@ -322,9 +322,21 @@ pub struct FakeCloud {
     thread: Option<JoinHandle<()>>,
 }
 
+pub struct CloudRequest {
+    pub line: String,
+    /// The `sessionId` header.
+    pub session: String,
+    pub body: String,
+}
+
 impl FakeCloud {
     /// `route(request_line) -> (status, json)` answers each request.
     pub fn start(route: impl Fn(&str) -> (u16, Value) + Send + 'static) -> Self {
+        Self::start_with(move |request| route(&request.line))
+    }
+
+    /// Like `start`, for a route that also looks at the session or the body.
+    pub fn start_with(route: impl Fn(&CloudRequest) -> (u16, Value) + Send + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let host = listener.local_addr().unwrap().to_string();
@@ -344,23 +356,28 @@ impl FakeCloud {
                     if reader.read_line(&mut line).unwrap_or(0) == 0 {
                         continue;
                     }
-                    let mut length = 0;
+                    let (mut length, mut session) = (0, String::new());
                     loop {
                         let mut header = String::new();
                         reader.read_line(&mut header).unwrap();
-                        if header.trim().is_empty() {
+                        let Some((name, value)) = header.split_once(':') else {
                             break;
-                        }
-                        if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:")
-                        {
-                            length = v.trim().parse().unwrap();
+                        };
+                        match name.to_ascii_lowercase().as_str() {
+                            "content-length" => length = value.trim().parse().unwrap(),
+                            "sessionid" => session = value.trim().to_owned(),
+                            _ => {}
                         }
                     }
                     let mut body = vec![0; length];
                     reader.read_exact(&mut body).unwrap();
-                    let line = line.trim_end().to_owned();
-                    requests.lock().unwrap().push(line.clone());
-                    let (status, payload) = route(&line);
+                    let request = CloudRequest {
+                        line: line.trim_end().to_owned(),
+                        session,
+                        body: String::from_utf8(body).unwrap(),
+                    };
+                    requests.lock().unwrap().push(request.line.clone());
+                    let (status, payload) = route(&request);
                     let payload = payload.to_string();
                     let _ = write!(
                         reader.get_mut(),

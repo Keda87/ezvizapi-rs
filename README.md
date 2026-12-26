@@ -21,7 +21,8 @@ CLI, type `ezvizapi` instead.
 Early development. Password login with email MFA, session refresh, device
 listing, PTZ, camera key, live streaming and video decryption have been verified
 against the real EZVIZ cloud with one encrypted camera that sends HEVC over RTP.
-The MPEG-PS stream path has only been tested against fake servers.
+The MPEG-PS stream path and automatic reconnects have only been tested against
+fake servers.
 
 | Milestone | Scope                                           | State   |
 | --------- | ----------------------------------------------- | ------- |
@@ -29,7 +30,7 @@ The MPEG-PS stream path has only been tested against fake servers.
 | M1        | Login, refresh, MFA, pagelist, PTZ, camera key  | Done (email MFA only) |
 | M2        | VTM/VTDU live stream, loopback HTTP server      | Done (real camera: RTP only) |
 | M3        | Video decryption                                | Done (real camera: HEVC only) |
-| M4        | Hardening                                       | Partial |
+| M4        | Hardening                                       | Partial (real camera: no reconnect or MPEG-PS test yet) |
 
 Details are in the [design spec](docs/superpowers/specs/2026-12-26-ezvizapi-rs-design.md).
 
@@ -93,6 +94,11 @@ first, the command says so; rerun with `--sms-code CODE`.
 `--token-file` defaults to `ezviz_token.json` in the current directory. Session
 IDs are never printed.
 
+If the camera drops mid-stream, the server reconnects and the same HTTP response
+goes on. It keeps trying for about 30 seconds with growing pauses, and asks the
+cloud for a new stream URL when the old one no longer works. If that refreshes the
+session, the new token is saved to the token file right away.
+
 The token file uses the same JSON format as `pyezvizapi`, so an existing one
 works without conversion.
 
@@ -135,6 +141,17 @@ fn main() -> ezvizapi::Result<()> {
     }
     Ok(())
 }
+```
+
+A stream can refresh the session in the background while it reconnects. Save the
+new token when that happens, because the old one stops working:
+
+```rust,ignore
+client.on_token_rotated(|token| {
+    if let Err(err) = save_token(Path::new("ezviz_token.json"), token) {
+        eprintln!("could not save the session: {err}");
+    }
+});
 ```
 
 ## Security
