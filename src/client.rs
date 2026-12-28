@@ -23,6 +23,8 @@ const SEND_CODE_CHANNEL: &str = "/v3/users/checkcode/mt/unlogin/v5";
 const PAGELIST: &str = "/v3/userdevices/v1/resources/pagelist";
 const DEVICES: &str = "/v3/devices/";
 const PTZ_CONTROL: &str = "/ptzControl";
+const CHANGE_DEFENCE: &str = "/changeDefenceStatusReq";
+const ALARMS: &str = "/v3/alarms/v2/advanced";
 const CAM_ENCRYPTKEY: &str = "/api/device/query/encryptkey";
 const STREAMING_VTM: &str = "/v3/streaming/vtm/";
 const VTDU_TOKEN: &str = "/vtdutoken2";
@@ -268,17 +270,7 @@ impl EzvizClient {
     /// [`login`](Self::login) first: this makes another request, and a refreshed
     /// session is lost if the process stops before it is saved.
     pub fn discover_services(&mut self) -> Result<()> {
-        let mut attempt = 0;
-        let mut response = loop {
-            let used = self.session_id();
-            let response = self.authed(|client| client.get(SERVER_INFO))?;
-            // An expired session can also arrive as HTTP 200, `meta.code` 401.
-            if meta_code(&response) != Some(401) || attempt == MAX_RETRIES {
-                break response;
-            }
-            attempt += 1;
-            self.relogin(&used)?;
-        };
+        let mut response = self.authed(|client| client.get(SERVER_INFO))?;
         if meta_code(&response) != Some(200) {
             return Err(api_error(meta_code(&response), "service discovery failed"));
         }
@@ -336,6 +328,43 @@ impl EzvizClient {
             Ok(true)
         } else {
             Err(api_error(response_code(&response), "could not control PTZ"))
+        }
+    }
+
+    /// Arms (`true`) or disarms the camera's motion detection. Sending the same
+    /// state twice is harmless, so it is retried after a re-login. `Ok` means the
+    /// cloud accepted the command; the device list can show the old state for
+    /// several seconds.
+    pub fn set_camera_defence(&mut self, serial: &str, armed: bool, channel: u8) -> Result<()> {
+        check_serial(serial)?;
+        let path = format!("{DEVICES}{serial}/{channel}{CHANGE_DEFENCE}");
+        let form = [
+            ("type", "Global"),
+            ("status", if armed { "1" } else { "0" }),
+            ("actor", "V"),
+        ];
+        let response = self.authed(|client| client.send_form("PUT", &path, &form))?;
+        match meta_code(&response) {
+            Some(200) => Ok(()),
+            code => Err(api_error(code, "could not arm or disarm the camera")),
+        }
+    }
+
+    /// The camera's latest `limit` alarms (motion and other events), as the
+    /// cloud's JSON.
+    pub fn get_alarm_info(&mut self, serial: &str, limit: u32) -> Result<Value> {
+        check_serial(serial)?;
+        let limit = limit.to_string();
+        let query = [
+            ("deviceSerials", serial),
+            ("queryType", "-1"),
+            ("limit", limit.as_str()),
+            ("stype", "-1"),
+        ];
+        let response = self.authed(|client| client.request("GET", ALARMS, &query, None))?;
+        match meta_code(&response) {
+            Some(200) => Ok(response),
+            code => Err(api_error(code, "could not get alarms")),
         }
     }
 
@@ -492,15 +521,18 @@ impl EzvizClient {
         for _ in 0..=MAX_RETRIES {
             let used = self.session_id();
             let page = self.authed(|client| client.request("GET", PAGELIST, &query, None))?;
-            if meta_code(&page) == Some(200) {
-                return Ok(page);
+            match meta_code(&page) {
+                Some(200) => return Ok(page),
+                // `authed` has already used up the retries for this one.
+                Some(401) => break,
+                _ => self.relogin(&used)?,
             }
-            self.relogin(&used)?;
         }
         Err(api_error(None, "pagelist retries exceeded"))
     }
 
-    /// Runs `call`, re-authenticating and retrying when the cloud answers 401.
+    /// Runs `call`, re-authenticating and retrying when the cloud rejects the
+    /// session: with HTTP 401, or with HTTP 200 and `meta.code` 401.
     fn authed(&mut self, call: impl Fn(&Self) -> Result<Value>) -> Result<Value> {
         for _ in 0..MAX_RETRIES {
             let used = self.session_id();
@@ -508,6 +540,7 @@ impl EzvizClient {
                 Err(Error::Api {
                     code: Some(401), ..
                 }) => self.relogin(&used)?,
+                Ok(response) if meta_code(&response) == Some(401) => self.relogin(&used)?,
                 other => return other,
             }
         }
@@ -1186,6 +1219,25 @@ mod tests {
     }
 
     #[test]
+    fn pagelist_gives_up_on_a_session_the_cloud_keeps_rejecting() {
+        // 4 rejected pages with a successful refresh between them; one more
+        // request would fail to connect.
+        let rejected = json!({"meta": {"code": 401}});
+        let mut responses = vec![rejected.clone()];
+        for _ in 0..3 {
+            responses.push(refreshed());
+            responses.push(rejected.clone());
+        }
+        let (host, server) = serve(responses);
+        let mut client = client(&host, None, session_token());
+        assert!(matches!(
+            client.get_page_list(),
+            Err(Error::Api { code: None, .. })
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
     fn ptz_sends_the_control_form_and_acknowledges() {
         let (host, server) = serve(vec![json!({"meta": {"code": 200}})]);
         let mut client = client(&host, None, session_token());
@@ -1227,8 +1279,99 @@ mod tests {
 
     #[test]
     fn ptz_refuses_serials_that_alter_the_route() {
+        // Nothing listens there, so a request that is sent fails as `Error::Http`.
         let mut client = client("127.0.0.1:1", None, session_token());
-        assert!(client.ptz_control("UP", "../x", "START", 4, 1).is_err());
+        assert!(matches!(
+            client.ptz_control("UP", "../x", "START", 4, 1),
+            Err(Error::Api { code: None, .. })
+        ));
+    }
+
+    #[test]
+    fn defence_sends_the_armed_state_for_the_channel() {
+        let ok = json!({"meta": {"code": 200}});
+        let (host, server) = serve(vec![ok.clone(), ok]);
+        let mut client = client(&host, None, session_token());
+        client.set_camera_defence("SER123", true, 2).unwrap();
+        client.set_camera_defence("SER123", false, 1).unwrap();
+        let requests = server.join().unwrap();
+        assert!(requests[0]
+            .line
+            .starts_with("PUT /v3/devices/SER123/2/changeDefenceStatusReq "));
+        for field in ["type=Global", "status=1", "actor=V"] {
+            assert!(requests[0].body.split('&').any(|p| p == field), "{field}");
+        }
+        assert!(requests[1].body.split('&').any(|p| p == "status=0"));
+    }
+
+    #[test]
+    fn a_rejected_arm_or_disarm_is_an_error() {
+        let (host, server) = serve(vec![json!({"meta": {"code": 504}})]);
+        let mut client = client(&host, None, session_token());
+        assert!(matches!(
+            client.set_camera_defence("SER123", false, 1),
+            Err(Error::Api {
+                code: Some(504),
+                ..
+            })
+        ));
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn defence_and_alarms_renew_a_rejected_session() {
+        for rejection in [json!({"__status": 401}), json!({"meta": {"code": 401}})] {
+            let ok = json!({"meta": {"code": 200}});
+            let (host, server) = serve(vec![
+                rejection.clone(),
+                refreshed(),
+                ok.clone(),
+                rejection,
+                refreshed(),
+                ok,
+            ]);
+            let mut client = client(&host, None, session_token());
+            client.set_camera_defence("SER123", true, 1).unwrap();
+            client.get_alarm_info("SER123", 1).unwrap();
+            let requests = server.join().unwrap();
+            for refresh in [&requests[1], &requests[4]] {
+                assert!(refresh.line.starts_with("PUT /v3/apigateway/login "));
+            }
+        }
+    }
+
+    #[test]
+    fn alarm_info_queries_one_camera_and_rejects_failures() {
+        let (host, server) = serve(vec![
+            json!({"meta": {"code": 200}, "alarms": [{"alarmType": 10002}]}),
+            json!({"meta": {"code": 500}}),
+        ]);
+        let mut client = client(&host, None, session_token());
+        let info = client.get_alarm_info("SER123", 5).unwrap();
+        assert_eq!(info["alarms"][0]["alarmType"], 10002);
+        assert!(client.get_alarm_info("SER123", 5).is_err());
+        let line = &server.join().unwrap()[0].line;
+        assert!(line.starts_with("GET /v3/alarms/v2/advanced?"));
+        for param in [
+            "deviceSerials=SER123",
+            "limit=5",
+            "queryType=-1",
+            "stype=-1",
+        ] {
+            assert!(line.contains(param), "{param}");
+        }
+    }
+
+    #[test]
+    fn defence_and_alarms_refuse_serials_that_alter_the_route() {
+        // Nothing listens there, so a request that is sent fails as `Error::Http`.
+        let mut client = client("127.0.0.1:1", None, session_token());
+        for error in [
+            client.set_camera_defence("../x", true, 1).unwrap_err(),
+            client.get_alarm_info("a&b", 1).unwrap_err(),
+        ] {
+            assert!(matches!(error, Error::Api { code: None, .. }), "{error:?}");
+        }
     }
 
     #[test]

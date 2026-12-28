@@ -53,6 +53,22 @@ enum Command {
         #[arg(long, default_value_t = 5)]
         speed: u8,
     },
+    /// Arm or disarm a camera's motion detection.
+    Defence {
+        #[arg(long)]
+        serial: String,
+        #[arg(long, default_value_t = 1)]
+        channel: u8,
+        #[arg(long, value_parser = ["arm", "disarm"])]
+        state: String,
+    },
+    /// Print a camera's latest alarms (motion and other events) as JSON.
+    Alarms {
+        #[arg(long)]
+        serial: String,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
+        limit: u32,
+    },
     /// Live camera stream (cloud VTM/VTDU).
     Stream {
         #[command(subcommand)]
@@ -126,6 +142,20 @@ fn main() -> ExitCode {
         }) => with_client(path, |client| {
             client.ptz_control(&command, &serial, &action, speed, channel)?;
             println!("ptz: ok");
+            Ok(())
+        }),
+        Some(Command::Defence {
+            serial,
+            channel,
+            state,
+        }) => with_client(path, |client| {
+            client.set_camera_defence(&serial, state == "arm", channel)?;
+            println!("defence: ok");
+            Ok(())
+        }),
+        Some(Command::Alarms { serial, limit }) => with_client(path, |client| {
+            let alarms = client.get_alarm_info(&serial, limit)?;
+            println!("{}", serde_json::to_string(&alarms)?);
             Ok(())
         }),
         Some(Command::Stream { action }) => stream(path, action),

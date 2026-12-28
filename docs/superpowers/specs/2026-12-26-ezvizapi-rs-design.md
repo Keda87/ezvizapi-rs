@@ -37,6 +37,9 @@ Initial implementation explicitly excludes:
 - RTP depacketization and AAC audio unless live camera validation proves it is
   required for parity
 
+Added since: arming and disarming motion detection, and reading the latest alarms
+on request (CLI `defence` and `alarms`).
+
 ## Reference implementation
 
 Behavior is sourced from the installed Python package:

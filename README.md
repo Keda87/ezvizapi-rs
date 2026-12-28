@@ -72,6 +72,16 @@ cargo run -- ptz --serial SERIAL --command LEFT --action START
 cargo run -- ptz --serial SERIAL --command LEFT --action STOP
 ```
 
+Arm or disarm motion detection, and read the latest alarms (JSON):
+
+```sh
+cargo run -- defence --serial SERIAL --state arm      # or: disarm
+cargo run -- alarms --serial SERIAL --limit 5
+```
+
+`defence: ok` means the cloud accepted the command. `pagelist` can still show the
+old state for several seconds.
+
 Stream a camera's live video. The server prints a loopback URL serving the
 camera's raw MPEG-PS; it needs no FFmpeg:
 
