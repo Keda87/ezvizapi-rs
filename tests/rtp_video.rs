@@ -145,3 +145,69 @@ fn the_fallback_only_applies_after_the_probe_window() {
     }
     assert!(out.is_empty(), "undecided before 32 packets, as in Python");
 }
+
+/// A session joined between key frames: `count` pictures on payload type 96
+/// before the camera's first descriptor, and the Annex B bytes they carry.
+fn undescribed_pictures(count: u16) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut bodies = Vec::new();
+    let mut expected = Vec::new();
+    for sequence in 0..count {
+        // An SEI first: a plain picture header could also be H.264.
+        let header = if sequence == 0 { 0x4E } else { 0x02 };
+        let nal = [header, 0x01, 0xD0, sequence as u8, 0x55, 0x66];
+        let mut body = vec![0x80, 0x80 | 96];
+        body.extend(sequence.to_be_bytes());
+        body.extend((u32::from(sequence) * 6000).to_be_bytes());
+        body.extend(0x1234_5678u32.to_be_bytes());
+        body.extend(nal);
+        bodies.push(body);
+        expected.extend([0, 0, 0, 1]);
+        expected.extend(nal);
+    }
+    (bodies, expected)
+}
+
+#[test]
+fn a_descriptor_for_an_unused_payload_type_does_not_silence_running_video() {
+    // Reconnecting between key frames: the video on 96 is already running when
+    // the key frame's descriptor announces HEVC on 15, which never carries any.
+    let (mut bodies, mut expected) = undescribed_pictures(40);
+    let (described, video_bytes) = common::real_shaped_hevc_rtp();
+    bodies.extend(described);
+    expected.extend(video_bytes);
+    let mut video = RtpVideo::new(None);
+    let mut out = Vec::new();
+    for body in &bodies {
+        video.push(body, &mut out).unwrap();
+    }
+    assert!(out == expected, "{} vs {} bytes", out.len(), expected.len());
+}
+
+#[test]
+fn running_video_moves_to_the_described_payload_type_once_it_carries_media() {
+    let (mut bodies, mut expected) = undescribed_pictures(40);
+    let packet = |payload_type: u8, sequence: u16, described: bool, nal: &[u8]| {
+        let mut body = vec![if described { 0x90 } else { 0x80 }, 0x80 | payload_type];
+        body.extend(sequence.to_be_bytes());
+        body.extend(900_000u32.to_be_bytes());
+        body.extend(0x1234_5678u32.to_be_bytes());
+        if described {
+            // One word: descriptor 0x45, HEVC (0x24) on payload type 97.
+            body.extend([0x40, 0x00, 0, 1, 0x45, 2, 0x24, 97]);
+        }
+        body.extend_from_slice(nal);
+        body
+    };
+    let moved = [0x02, 0x01, 0xD0, 0xAA];
+    bodies.push(packet(97, 40, true, &moved));
+    // Whatever still arrives on the old type is no longer the video.
+    bodies.push(packet(96, 41, false, &[0x02, 0x01, 0xD0, 0xBB]));
+    expected.extend([0, 0, 0, 1]);
+    expected.extend(moved);
+    let mut video = RtpVideo::new(None);
+    let mut out = Vec::new();
+    for body in &bodies {
+        video.push(body, &mut out).unwrap();
+    }
+    assert!(out == expected, "{} vs {} bytes", out.len(), expected.len());
+}

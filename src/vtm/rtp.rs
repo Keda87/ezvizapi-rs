@@ -331,8 +331,9 @@ pub struct Detected {
     pub codec: VideoCodec,
     /// Payload types carrying the selected video.
     video_payload_types: HashSet<u8>,
-    /// The descriptors name another payload type than the video uses.
-    stale_route: bool,
+    /// The video was found by its content: no descriptor names its payload
+    /// type, or they name one that carried nothing.
+    undescribed: bool,
 }
 
 /// Whether an undescribed packet looks like video of `codec`
@@ -404,7 +405,7 @@ impl Detector {
         if authoritative {
             video_probe.retain(|pt| selected.contains(pt));
         }
-        let mut stale_route = false;
+        let mut undescribed = !authoritative;
         if authoritative
             && self.consumed >= CODEC_PROBE_MAX_PACKETS
             && video_probe.is_empty()
@@ -426,7 +427,7 @@ impl Detector {
                 })
                 .map(|p| p.payload_type)
                 .collect();
-            stale_route = !video_probe.is_empty();
+            undescribed = !video_probe.is_empty();
         }
         if video_probe.is_empty() {
             if self.consumed >= CODEC_PROBE_MAX_PACKETS {
@@ -439,12 +440,12 @@ impl Detector {
         }
         Ok(Some(Detected {
             codec,
-            video_payload_types: if authoritative && !stale_route {
-                selected
-            } else {
+            video_payload_types: if undescribed {
                 video_probe.into_iter().collect()
+            } else {
+                selected
             },
-            stale_route,
+            undescribed,
         }))
     }
 
@@ -460,7 +461,7 @@ impl Detector {
         Ok(Detected {
             codec,
             video_payload_types,
-            stale_route: false,
+            undescribed: !self.route.has_video_descriptor(),
         })
     }
 }
@@ -772,7 +773,7 @@ impl VideoStream {
         out: &mut Vec<u8>,
     ) -> Self {
         let mut route = Route::default();
-        if detected.stale_route {
+        if detected.undescribed {
             route.video_fallbacks = detected.video_payload_types.clone();
         }
         let mut stream = Self {
@@ -800,14 +801,27 @@ impl VideoStream {
 
     fn push_packet(&mut self, packet: &RtpPacket, out: &mut Vec<u8>) {
         self.route.absorb(packet);
+        let described = self
+            .route
+            .codec_payload_types(codec_name(self.detected.codec));
+        // Descriptors come with key frames, so a session joined in between is
+        // already running when the first one arrives. Real cameras announce a
+        // payload type that never carries media: only leave the running video
+        // once the announced type delivers.
+        if self.detected.undescribed
+            && described.contains(&packet.payload_type)
+            && !packet.payload.is_empty()
+        {
+            self.detected.undescribed = false;
+            self.route.video_fallbacks.clear();
+        }
         if self.route.kind(packet.payload_type) != Kind::Video {
             return;
         }
-        let routed = if self.route.has_video_descriptor() && !self.detected.stale_route {
-            self.route
-                .codec_payload_types(codec_name(self.detected.codec))
+        let routed = if self.route.has_video_descriptor() && !self.detected.undescribed {
+            &described
         } else {
-            self.detected.video_payload_types.clone()
+            &self.detected.video_payload_types
         };
         if !routed.contains(&packet.payload_type) {
             return;
