@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use ezvizapi::{
-    load_token, save_token, Error, EzvizClient, LoginResult, StreamFormat, StreamOptions,
-    StreamServer, StreamStatus, Token,
+    load_token, save_token, CameraTime, Coverage, Error, EzvizClient, LoginResult, MediaKey,
+    StreamFormat, StreamOptions, StreamServer, StreamStatus, Token,
 };
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+use tempfile::NamedTempFile;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -69,6 +70,38 @@ enum Command {
         #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
     },
+    /// List the footage on a camera's SD card as JSON.
+    Recordings {
+        #[arg(long)]
+        serial: String,
+        #[arg(long, default_value_t = 1)]
+        channel: u8,
+        /// On the camera's clock, for example 2026-12-28T10:00:00.
+        #[arg(long)]
+        begin: CameraTime,
+        /// At most 64 days after --begin.
+        #[arg(long)]
+        end: CameraTime,
+    },
+    /// Save footage from a camera's SD card to an MPEG-PS file.
+    ///
+    /// Takes about as long as the footage itself.
+    Playback {
+        #[arg(long)]
+        serial: String,
+        #[arg(long, default_value_t = 1)]
+        channel: u8,
+        /// On the camera's clock, for example 2026-12-28T10:11:00.
+        #[arg(long)]
+        begin: CameraTime,
+        /// At most 10 minutes after --begin.
+        #[arg(long)]
+        end: CameraTime,
+        #[arg(long)]
+        out: PathBuf,
+        #[command(flatten)]
+        decrypt: DecryptArgs,
+    },
     /// Live camera stream (cloud VTM/VTDU).
     Stream {
         #[command(subcommand)]
@@ -113,7 +146,8 @@ enum StreamCommand {
 
 #[derive(Debug, clap::Args)]
 struct DecryptArgs {
-    /// Decrypt the video of an encrypted camera with its key from the cloud.
+    /// Decrypt the video of an encrypted camera with its key from the cloud
+    /// (`playback` decrypts the audio too).
     #[arg(long)]
     decrypt_video: bool,
     /// Verification code, when the cloud asks for one before giving the key.
@@ -158,6 +192,30 @@ fn main() -> ExitCode {
             println!("{}", serde_json::to_string(&alarms)?);
             Ok(())
         }),
+        Some(Command::Recordings {
+            serial,
+            channel,
+            begin,
+            end,
+        }) => with_client(path, |client| {
+            let recordings: Vec<_> = client
+                .search_recordings(&serial, channel, begin, end)?
+                .iter()
+                .map(
+                    |r| serde_json::json!({"begin": r.begin.to_string(), "end": r.end.to_string()}),
+                )
+                .collect();
+            println!("{}", serde_json::to_string(&recordings)?);
+            Ok(())
+        }),
+        Some(Command::Playback {
+            serial,
+            channel,
+            begin,
+            end,
+            out,
+            decrypt,
+        }) => playback(path, &serial, channel, begin, end, &out, &decrypt),
         Some(Command::Stream { action }) => stream(path, action),
         None => return show_token(path),
     };
@@ -272,6 +330,91 @@ fn login(path: &Path, username: Option<&str>, mfa_code: Option<String>) -> CliRe
     Ok(())
 }
 
+fn media_key(client: &mut EzvizClient, serial: &str, args: &DecryptArgs) -> CliResult<MediaKey> {
+    client
+        .get_media_key(serial, args.sms_code.as_deref())
+        .map_err(|err| match err {
+            Error::MfaRequired => "the camera key needs a verification code: rerun with --sms-code"
+                .to_owned()
+                .into(),
+            other => other.into(),
+        })
+}
+
+fn playback(
+    path: &Path,
+    serial: &str,
+    channel: u8,
+    begin: CameraTime,
+    end: CameraTime,
+    out: &Path,
+    decrypt: &DecryptArgs,
+) -> CliResult {
+    // Only a check, so that Ctrl+C leaves no file behind: an unusable `--out` must
+    // not cost a verification code or a long download.
+    stage(out)?;
+    // The token is saved before the download, which Ctrl+C can cut short.
+    let (playback, key) = with_client(path, |client| {
+        let playback = client.prepare_playback(serial, channel, begin, end)?;
+        // Last: this can use up the verification code.
+        let key = decrypt
+            .decrypt_video
+            .then(|| media_key(client, serial, decrypt))
+            .transpose()?;
+        Ok((playback, key))
+    })?;
+    let clip = playback.download(key.as_ref())?;
+    let mut file = stage(out)?;
+    file.write_all(&clip.data)?;
+    if let Err(err) = file.persist(out) {
+        // For example a player that holds the old file open on Windows.
+        let (_, kept) = err.file.keep()?;
+        return Err(format!(
+            "cannot write {}: {}; the clip is in {}",
+            out.display(),
+            err.error,
+            kept.display()
+        )
+        .into());
+    }
+    println!(
+        "playback: {} bytes, {:.1} s -> {}",
+        clip.data.len(),
+        clip.seconds,
+        out.display()
+    );
+    match clip.coverage {
+        Coverage::Full => {}
+        Coverage::Gaps => {
+            eprintln!("ezvizapi: warning: the camera has no footage for part of that time");
+        }
+        Coverage::Uncertain => {
+            eprintln!("ezvizapi: warning: part of the clip can be missing or damaged; try again");
+        }
+    }
+    Ok(())
+}
+
+/// A temporary file next to `out`, to be renamed to it.
+fn stage(out: &Path) -> CliResult<NamedTempFile> {
+    let dir = match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let mut builder = tempfile::Builder::new();
+    // A name that makes sense if the file has to stay.
+    builder.prefix("ezvizapi-").suffix(".ps");
+    // Like any new file; by default only the owner could read it.
+    #[cfg(unix)]
+    builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o666));
+    let staged = if out.is_dir() {
+        Err(io::ErrorKind::IsADirectory.into())
+    } else {
+        builder.tempfile_in(dir)
+    };
+    staged.map_err(|err| format!("cannot write {}: {err}", out.display()).into())
+}
+
 fn stream(path: &Path, action: StreamCommand) -> CliResult {
     if let StreamCommand::Dump {
         serial,
@@ -307,16 +450,7 @@ fn stream(path: &Path, action: StreamCommand) -> CliResult {
     // Start (and save a rotated token) before the long wait below.
     let server = with_client(path, |client| {
         Ok(if decrypt.decrypt_video {
-            let key = client
-                .get_media_key(serial, decrypt.sms_code.as_deref())
-                .map_err(|err| match err {
-                    Error::MfaRequired => {
-                        "the camera key needs a verification code: rerun with --sms-code"
-                            .to_owned()
-                            .into()
-                    }
-                    other => Box::<dyn std::error::Error>::from(other),
-                })?;
+            let key = media_key(client, serial, decrypt)?;
             client.start_stream_with_key(serial, channel, key)?
         } else {
             client.start_stream(serial, channel, StreamOptions::default())?

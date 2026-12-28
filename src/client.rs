@@ -25,6 +25,7 @@ const DEVICES: &str = "/v3/devices/";
 const PTZ_CONTROL: &str = "/ptzControl";
 const CHANGE_DEFENCE: &str = "/changeDefenceStatusReq";
 const ALARMS: &str = "/v3/alarms/v2/advanced";
+const RECORDINGS: &str = "/v3/streaming/v2/records";
 const CAM_ENCRYPTKEY: &str = "/api/device/query/encryptkey";
 const STREAMING_VTM: &str = "/v3/streaming/vtm/";
 const VTDU_TOKEN: &str = "/vtdutoken2";
@@ -365,6 +366,38 @@ impl EzvizClient {
         match meta_code(&response) {
             Some(200) => Ok(response),
             code => Err(api_error(code, "could not get alarms")),
+        }
+    }
+
+    /// One answer of the SD card index; times are `2026-12-28T10:11:05` on the
+    /// camera's clock.
+    pub(crate) fn recordings_page(
+        &mut self,
+        serial: &str,
+        channel: u8,
+        begin: &str,
+        end: &str,
+        size: usize,
+    ) -> Result<Value> {
+        check_serial(serial)?;
+        let (channel, size) = (channel.to_string(), size.to_string());
+        let query = [
+            ("deviceSerial", serial),
+            ("channelNo", channel.as_str()),
+            ("startTime", begin),
+            ("stopTime", end),
+            ("size", size.as_str()),
+            ("sortBy", "0"),
+            ("requireLabel", "0"),
+        ];
+        let response = self.authed(|client| client.request("GET", RECORDINGS, &query, None))?;
+        match meta_code(&response) {
+            Some(200) => Ok(response),
+            // What the camera answers for a time without footage.
+            Some(2004) if response["meta"]["moreInfo"]["DEVICE_EXCEPTION"] == "70" => {
+                Ok(serde_json::json!({"records": []}))
+            }
+            code => Err(api_error(code, "could not list the recordings")),
         }
     }
 

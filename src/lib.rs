@@ -12,4 +12,5 @@ pub use media::MediaKey;
 pub use proxy::{StreamServer, StreamStatus};
 pub use token::{load_token, save_token, Token};
 pub use vtm::bootstrap::StreamOptions;
+pub use vtm::playback::{CameraTime, Clip, Coverage, Playback, Recording};
 pub use vtm::{SessionConfig, StreamFormat};

@@ -16,6 +16,8 @@ const POLL: Duration = Duration::from_millis(50);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Control packets inspected while waiting for `StreamInfoRsp` (as Python).
 const MAX_CONTROL_PACKETS: usize = 20;
+/// `StreamInfoRsp` result of a playback request for a time without footage.
+const NO_RECORDING: u64 = 5402;
 /// Redirects followed during the handshake (as Python).
 const MAX_REDIRECTS: u32 = 3;
 
@@ -130,6 +132,7 @@ pub fn start(
     stop: &AtomicBool,
 ) -> Result<(VtmConn, StreamInfoResponse)> {
     let deadline = Instant::now() + cfg.startup;
+    let playback = protocol::is_playback_url(url);
     let mut url = url.to_owned();
     let mut key: Option<String> = None;
     let mut redirects = 0;
@@ -158,6 +161,11 @@ pub fn start(
                         match (&info.streamurl, &info.vtmstreamkey) {
                             (Some(next), Some(next_key)) if redirects < MAX_REDIRECTS => {
                                 redirect = Some((next.clone(), next_key.clone()));
+                            }
+                            _ if playback && info.result == Some(NO_RECORDING) => {
+                                return Err(Error::Stream(
+                                    "the camera has no recording at that time",
+                                ))
                             }
                             _ => return Err(Error::Stream("the VTM server refused the stream")),
                         }

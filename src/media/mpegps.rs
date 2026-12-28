@@ -300,6 +300,48 @@ pub fn packet_pts(data: &[u8], start: usize, end: usize) -> Option<u64> {
     )
 }
 
+/// Seconds of video by its PES timestamps. A jump of more than a second (a gap
+/// in the footage, or a clock reset) does not count.
+pub fn video_seconds(data: &[u8]) -> f64 {
+    const WRAP: u64 = 1 << 33;
+    const SECOND: u64 = 90_000;
+    let mut latest = None;
+    let mut ticks = 0;
+    for packet in video_decrypt_ranges(data) {
+        if !is_video_stream_id(packet.stream_id) {
+            continue;
+        }
+        let Some(pts) = packet_pts(data, packet.start, packet.end) else {
+            continue;
+        };
+        if let Some(latest) = latest {
+            let step = (pts + WRAP - latest) % WRAP;
+            if step <= SECOND {
+                ticks += step;
+            } else if WRAP - step <= SECOND {
+                // A frame sent after a later one (B-frames) adds no time.
+                continue;
+            }
+        }
+        latest = Some(pts);
+    }
+    ticks as f64 / SECOND as f64
+}
+
+/// True when `data` is nothing but whole packets, one after the other. Damage
+/// after a video packet can go unnoticed: cameras send overlong ones, which
+/// [`video_decrypt_ranges`] accepts.
+pub fn is_completely_framed(data: &[u8]) -> bool {
+    let mut end = 0;
+    for packet in video_decrypt_ranges(data) {
+        if packet.start != end {
+            return false;
+        }
+        end = packet.end;
+    }
+    end == data.len()
+}
+
 /// Payload ranges of video PES packets (`_video_pes_payload_ranges`).
 pub fn video_pes_payload_ranges(data: &[u8]) -> Vec<(usize, usize)> {
     let packets: std::collections::HashMap<usize, usize> = video_decrypt_ranges(data)

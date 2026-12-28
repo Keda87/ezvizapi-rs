@@ -1,8 +1,10 @@
-//! Cloud VTM/VTDU live streaming: bootstrap, ysproto framing and media source.
+//! Cloud VTM/VTDU streaming, live and from the SD card: bootstrap, ysproto
+//! framing and media source.
 
 pub mod bootstrap;
 pub mod conn;
 pub mod media;
+pub mod playback;
 pub mod probe;
 pub mod protocol;
 pub mod rtp;

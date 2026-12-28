@@ -183,6 +183,18 @@ impl EzvizClient {
     /// Resolves the ysproto URL of a camera channel's live stream: pagelist VTM
     /// section, VTDU token, and the app's `streamServerConfig` on top.
     pub(crate) fn live_stream_url(&mut self, serial: &str, channel: u8) -> Result<String> {
+        self.stream_url(serial, channel, CLIENT_TYPE, build_vtm_url)
+    }
+
+    /// Looks up the camera channel's stream server and token, and has `build`
+    /// make the URL from them.
+    pub(crate) fn stream_url(
+        &mut self,
+        serial: &str,
+        channel: u8,
+        client_type: u8,
+        build: impl FnOnce(&UrlParams<'_>) -> String,
+    ) -> Result<String> {
         let pagelist = self.get_vtm_page_list()?;
         let (resource, resource_id) = find_resource(&pagelist, serial, channel)?;
         let vtdu_token = self.get_vtdu_token()?;
@@ -197,14 +209,14 @@ impl EzvizClient {
         vtm.extend(self.get_vtm_info(serial, channel)?);
         let (host, port) = vtm_endpoint(&vtm)?;
         let biz = text(resource.get("streamBizUrl")).unwrap_or_default();
-        Ok(build_vtm_url(&UrlParams {
+        Ok(build(&UrlParams {
             host: &host,
             port,
             serial,
             stream_biz_url: &biz,
             vtdu_token: &vtdu_token,
             channel,
-            client_type: CLIENT_TYPE,
+            client_type,
             stream_index: STREAM_INDEX,
             timestamp_ms: now_ms(),
         }))

@@ -38,7 +38,8 @@ Initial implementation explicitly excludes:
   required for parity
 
 Added since: arming and disarming motion detection, and reading the latest alarms
-on request (CLI `defence` and `alarms`).
+on request (CLI `defence` and `alarms`); listing and downloading SD card footage
+through the cloud (CLI `recordings` and `playback`).
 
 ## Reference implementation
 

@@ -58,6 +58,8 @@ pub struct MediaSource {
     cfg: SessionConfig,
     stop: Arc<AtomicBool>,
     transport: Option<Transport>,
+    /// A recording's last packet arrives on a channel of its own.
+    playback: bool,
     next_keepalive: Instant,
     media_deadline: Instant,
 }
@@ -73,6 +75,7 @@ impl MediaSource {
             cfg,
             stop,
             transport: None,
+            playback: protocol::is_playback_url(url),
             next_keepalive: now + cfg.keepalive,
             media_deadline: now + cfg.first_media,
         })
@@ -120,7 +123,9 @@ impl MediaSource {
                     } else if matches!(
                         packet.header.channel,
                         protocol::CHANNEL_STREAM | protocol::CHANNEL_ENCRYPTED_STREAM
-                    ) {
+                    ) || (self.playback
+                        && packet.header.channel == protocol::CHANNEL_PLAYBACK_STREAM)
+                    {
                         return Ok(packet);
                     }
                 }

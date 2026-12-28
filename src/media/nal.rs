@@ -364,29 +364,32 @@ fn decrypt_video_payload_run(payload: &[u8], key: &MediaKey) -> Vec<u8> {
 
 fn decrypt_encrypted_header_video(data: &[u8], key: &MediaKey) -> Vec<u8> {
     let mut output = data.to_vec();
-    let mut offsets: Vec<usize> = Vec::new();
+    // Where the pieces of `payload` came from.
+    let mut pieces: Vec<(usize, usize)> = Vec::new();
     let mut payload: Vec<u8> = Vec::new();
-    let flush = |output: &mut Vec<u8>, offsets: &mut Vec<usize>, payload: &mut Vec<u8>| {
+    let flush = |output: &mut [u8], pieces: &mut Vec<(usize, usize)>, payload: &mut Vec<u8>| {
         if payload.is_empty() {
             return;
         }
         let plain = decrypt_video_payload_run(payload, key);
-        for (&at, byte) in offsets.iter().zip(plain) {
-            output[at] = byte;
+        let mut rest = &plain[..];
+        for (start, end) in pieces.drain(..) {
+            let (piece, tail) = rest.split_at(end - start);
+            output[start..end].copy_from_slice(piece);
+            rest = tail;
         }
-        offsets.clear();
         payload.clear();
     };
     let mut previous_end: Option<usize> = None;
     for (start, end) in video_pes_payload_ranges(data) {
         if previous_end.is_some_and(|prev| has_non_video_pes_packet(data, prev, start)) {
-            flush(&mut output, &mut offsets, &mut payload);
+            flush(&mut output, &mut pieces, &mut payload);
         }
-        offsets.extend(start..end);
+        pieces.push((start, end));
         payload.extend_from_slice(&data[start..end]);
         previous_end = Some(end);
     }
-    flush(&mut output, &mut offsets, &mut payload);
+    flush(&mut output, &mut pieces, &mut payload);
     output
 }
 

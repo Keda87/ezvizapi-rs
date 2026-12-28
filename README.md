@@ -82,6 +82,21 @@ cargo run -- alarms --serial SERIAL --limit 5
 `defence: ok` means the cloud accepted the command. `pagelist` can still show the
 old state for several seconds.
 
+List the footage on the camera's SD card (JSON), and save part of it, for example
+around an alarm. Times are on the camera's clock, like `alarmStartTimeStr` in
+`alarms`:
+
+```sh
+cargo run -- recordings --serial SERIAL --begin 2026-12-28T10:00:00 --end 2026-12-28T11:00:00
+cargo run -- playback --serial SERIAL --begin 2026-12-28T10:11:00 --end 2026-12-28T10:11:30 --out clip.ps
+```
+
+`recordings` covers at most 64 days at a time. `playback` writes MPEG-PS with
+audio and takes about as long as the footage, at most 10 minutes of it. The clip
+can start a few seconds early; a warning says when part of the requested time has
+no footage or can be missing. An encrypted camera needs `--decrypt-video`, as for
+`stream` below; here it decrypts the audio too.
+
 Stream a camera's live video. The server prints a loopback URL serving the
 camera's raw MPEG-PS; it needs no FFmpeg:
 

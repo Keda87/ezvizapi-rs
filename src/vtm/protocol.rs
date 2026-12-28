@@ -350,6 +350,34 @@ pub struct UrlParams<'a> {
 
 /// The `ysproto://host:port/live?...` URL sent in `StreamInfoReq`.
 pub fn build_vtm_url(p: &UrlParams<'_>) -> String {
+    format_url(p, "live", &url_params(p))
+}
+
+/// The `ysproto://host:port/playback?...` URL of an SD card recording, from
+/// `begin` to `end` (`20261228T101105Z`, in the camera's local time).
+pub fn build_playback_url(p: &UrlParams<'_>, begin: &str, end: &str) -> String {
+    let mut params = url_params(p);
+    params.retain(|(key, _)| key != "vip");
+    for (key, value) in [
+        ("begin", begin.to_owned()),
+        ("end", end.to_owned()),
+        ("serial", p.serial.to_owned()),
+        ("etp", "1".to_owned()),
+        ("rnd", (p.timestamp_ms & 0x7FFF_FFFF).to_string()),
+    ] {
+        set_param(&mut params, key.to_owned(), value);
+    }
+    format_url(p, "playback", &params)
+}
+
+/// Whether `url` asks for a recording rather than the live stream.
+pub(crate) fn is_playback_url(url: &str) -> bool {
+    url.split('?')
+        .next()
+        .is_some_and(|path| path.ends_with("/playback"))
+}
+
+fn url_params(p: &UrlParams<'_>) -> Vec<(String, String)> {
     let mut params = biz_params(p.stream_biz_url);
     for (key, value) in [
         ("dev", p.serial.to_owned()),
@@ -364,12 +392,16 @@ pub fn build_vtm_url(p: &UrlParams<'_>) -> String {
     ] {
         set_param(&mut params, key.to_owned(), value);
     }
+    params
+}
+
+fn format_url(p: &UrlParams<'_>, path: &str, params: &[(String, String)]) -> String {
     let query: Vec<String> = params
         .iter()
         .map(|(k, v)| format!("{}={}", quote_plus(k), quote_plus(v)))
         .collect();
     format!(
-        "ysproto://{}:{}/live?{}",
+        "ysproto://{}:{}/{path}?{}",
         format_host(p.host),
         p.port,
         query.join("&")
@@ -543,6 +575,19 @@ mod tests {
             build_vtm_url(&p),
             "ysproto://[2001:db8::1]:8554/live?k=2&e=&dev=E123&chn=1&stream=1&cln=9&isp=0&auth=1&ssn=t&vip=0&timestamp=5"
         );
+    }
+
+    #[test]
+    fn playback_url_matches_python() {
+        let mut p = params("?biz=1", "1.2.3.4", "tok", 1_700_000_000_123);
+        p.client_type = 3;
+        let url = build_playback_url(&p, "20261228T101100Z", "20261228T101130Z");
+        assert_eq!(
+            url,
+            "ysproto://1.2.3.4:8554/playback?biz=1&dev=E123&chn=2&stream=1&cln=3&isp=0&auth=1&ssn=tok&timestamp=1700000000123&begin=20261228T101100Z&end=20261228T101130Z&serial=E123&etp=1&rnd=1340434555"
+        );
+        assert!(is_playback_url(&url));
+        assert!(!is_playback_url("ysproto://h:1/live?x=/playback"));
     }
 
     #[test]
